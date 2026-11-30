@@ -154,10 +154,11 @@ Things to know:
 - Open interest is published once a day, at about 06:30 New York, as of the previous close (OPRA; documented by
   Databento and ThetaData). Before then Schwab's API answers 0 for every contract, so gamma, flip and walls would be
   empty. The map keeps each expiry's open interest under `<SYMBOL>_0DTE/oi/<expiry>.parquet` (in cash hours it asks
-  once a day for the next expiry, and after 16:00 it keeps the expiry it moves on to) and uses it until 06:30, with
-  a "Yesterday's open interest" line on the page. That figure is one day older than the one published at 06:30;
-  the map switches to the new one by itself. Without a saved file it looks for one in the last five days'
-  snapshots taken after 16:00.
+  once a day for the next three expiries, so a weekend, a holiday or a day without a run is covered, and after 16:00
+  it keeps the expiry it moves on to) and uses it until 06:30, with an "Open interest not yet published today" line
+  on the page that names when the figure was saved. That figure is at least one day older than the one published at
+  06:30; the map switches to the new one by itself. Without a saved file it looks for one in the last five days'
+  snapshots taken after 16:00; if there is none, the page line says so and the levels stay n/a until 06:30.
 - In cash hours the Greeks are computed at the index price that comes with the chain, at every snapshot. At the
   snapshots where the real /ES price is asked for (one every 10 seconds) they were computed at /ES minus the median
   basis until 15 November 2026, which is off by up to a point and made net gamma jump at each check.

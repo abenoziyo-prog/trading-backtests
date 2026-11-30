@@ -85,6 +85,7 @@ BASIS_EVERY = 10.0   # seconds between requests for the future's price while it 
 BASIS_KEEP = 60      # basis readings the levels' basis is the median of (60 x BASIS_EVERY = 10 minutes)
 RECOVER_S = 120.0    # seconds without a 429 before the loop takes back one step of a slowdown
 OI_LOOKBACK = 5      # days of saved snapshots searched for an earlier open interest of today's expiry
+NEXT_OI_EXPIRIES = 3  # upcoming expiries whose open interest is kept each day, so a weekend, holiday or skipped day is covered
 OI_PUBLISHED = "about 06:30 New York"   # when OPRA publishes the day's open interest (Databento, ThetaData docs)
 PRINT_EVERY = 15     # seconds between status lines in the terminal (--verbose prints every cycle)
 
@@ -213,29 +214,65 @@ def with_prior_oi(c: pd.DataFrame, saved: pd.DataFrame | None) -> pd.DataFrame:
     return m.assign(open_interest=m.open_interest.fillna(0.0))[c.columns]
 
 
-def oi_note(saved: pd.DataFrame) -> str:
+def nearest_oi(out: Path, symbol: str, expiry) -> pd.DataFrame | None:
+    """When nothing was saved for `expiry`: the saved open interest of the expiry nearest to it (another contract
+    set), as a stand-in by side and strike, so that the levels are not empty. Marked with `stand_in` = its expiry."""
+    folder = oi_file(out, symbol, expiry).parent
+    want = pd.Timestamp(str(expiry)[:10])
+    best = None
+    for f in folder.glob("*.parquet") if folder.exists() else []:
+        try:
+            gap = abs((pd.Timestamp(f.stem) - want).days)
+            s = pd.read_parquet(f)
+        except Exception:
+            continue
+        if f.stem == str(expiry)[:10] or s.empty or not (s.open_interest > 0).any():
+            continue
+        key = (gap, -pd.Timestamp(f.stem).value)   # nearest expiry; on a tie the later one
+        if best is None or key < best[0]:
+            best = (key, s.assign(stand_in=f.stem))
+    return None if best is None else best[1]
+
+
+def oi_note(saved: pd.DataFrame | None) -> str:
+    """The page line before today's open interest is published: which saved figure is used and from when."""
+    if saved is None:
+        return (f"not yet published today, and none is saved for any expiry. Levels stay n/a until Schwab sends it at "
+                f"{OI_PUBLISHED}; the map fills in by itself.")
     at = pd.Timestamp(saved["asof"].iloc[0])
-    return (f"Open interest from the previous publication (saved {at:%a %d %b %H:%M} New York). Schwab sends today's "
-            f"at {OI_PUBLISHED}; the map switches to it by itself.")
+    end = f"Schwab sends today's at {OI_PUBLISHED}; the map switches to it by itself."
+    if "stand_in" in saved:
+        exp = pd.Timestamp(saved["stand_in"].iloc[0])
+        return (f"not yet published today, and none was saved for today's contracts. STAND-IN: open interest of the "
+                f"{exp:%a %d %b} expiry (saved {at:%a %d %b %H:%M} New York), matched by strike. These are other "
+                f"contracts, so walls and levels are approximate. {end}")
+    return (f"not yet published today. Using the figure saved {at:%a %d %b %H:%M} New York (that day's publication, "
+            f"as of the close before it), so it is older than today's will be. {end}")
 
 
-def save_next_oi(client: ReadOnlyClient, symbol: str, now: datetime, out: Path) -> str | None:
-    """Once a day in cash hours: fetch the next expiry after today's (one request per day tried) and keep its open
-    interest, so that tomorrow morning's map has levels before 06:30 even if the map is stopped before 16:00."""
+def save_next_oi(client: ReadOnlyClient, symbol: str, now: datetime, out: Path) -> list[str]:
+    """Once a day in cash hours: fetch the next NEXT_OI_EXPIRIES expiries after today's (one request per weekday
+    tried, a holiday has no chain) and keep their open interest, so that the next mornings' maps have levels before
+    06:30 even after a weekend, a holiday or a day the map was not run. A later save of the same expiry replaces it."""
     from schwab.client import Client
-    for ahead in range(1, OI_LOOKBACK + 1):
+    saved = []
+    for ahead in range(1, 8):
         day = now.date() + timedelta(days=ahead)
         if day.weekday() >= 5:
             continue
         c, _ = snap.fetch_side(client, symbol, day, Client.Options.ContractType.ALL)
-        if len(c):
-            return f"{day}" if save_oi(out, symbol, c, now) else None
-    return None
+        if not len(c):
+            continue
+        if save_oi(out, symbol, c, now):
+            saved.append(f"{day}")
+        if len(saved) >= NEXT_OI_EXPIRIES:
+            break
+    return saved
 
 
 def prior_oi(client: ReadOnlyClient, symbol: str, now: datetime, state: dict, out: Path, c: pd.DataFrame) -> tuple[pd.DataFrame, str | None]:
     """Before Schwab has today's open interest: the chain with the saved one and the note the page shows. Once it
-    has it: keep it for tomorrow (this expiry once, and in cash hours the next expiry once a day)."""
+    has it: keep it for tomorrow (this expiry once, and in cash hours the next expiries once a day)."""
     if c.empty:
         return c, None
     exp = str(c.expiry.iloc[0])[:10]
@@ -246,16 +283,17 @@ def prior_oi(client: ReadOnlyClient, symbol: str, now: datetime, state: dict, ou
         if cash_open(now) and state.get("next_oi") != now.date():
             state["next_oi"] = now.date()
             try:
-                day = save_next_oi(client, symbol, now, out)
-                print(f"{now:%H:%M:%S}  {symbol}: open interest of the {day} expiry saved for tomorrow morning" if day else
+                days = save_next_oi(client, symbol, now, out)
+                print(f"{now:%H:%M:%S}  {symbol}: open interest of the {', '.join(days)} expiries saved for the next mornings" if days else
                       f"{now:%H:%M:%S}  {symbol}: no next expiry with open interest found", flush=True)
             except Exception as exc:
                 print(f"{now:%H:%M:%S}  {symbol}: could not save the next expiry's open interest: {repr(exc)[:160]}", flush=True)
         return c, None
     if state.get("oi_for") != exp:
-        state["oi_for"], state["oi_saved"] = exp, find_oi(out, symbol, exp, now)
+        saved = find_oi(out, symbol, exp, now)
+        state["oi_for"], state["oi_saved"] = exp, saved if saved is not None else nearest_oi(out, symbol, exp)
     saved = state["oi_saved"]
-    return (with_prior_oi(c, saved), oi_note(saved)) if saved is not None else (c, None)
+    return with_prior_oi(c, saved), oi_note(saved)
 
 
 def cycle(client: ReadOnlyClient, ses: Session, symbol: str, now: datetime, state: dict, out: Path, chain=None, px=None,

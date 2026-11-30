@@ -790,3 +790,71 @@ def test_nq_map_from_ndx_one_future_per_run_and_shared_request_limit(tmp_path):
     t2 = t1 + timedelta(minutes=6)
     d2 = ses.add(t2, zero_dte(c, 25040.0, t2, "$NDX"), strike_table(c, 25040.0, t2), 25150.0, basis, "test", 25040.0, 0.5)
     assert any("NQ moved +32.00 points" in n for n in d2["notes"]) and MOVES["/NQ"]["fut"] > MOVES["/ES"]["fut"]
+
+
+def test_the_close_basis_after_the_thanksgiving_half_day():
+    """2026-11-30 before the open: the chain's SPX price is Friday's 13:00 close (7,297.49). The old rule took the
+    latest 15:59 /ES bar, Wednesday's 7,196.75, for a basis of -100.74. The close of Friday 2026-11-27 is 13:00."""
+    from collections import namedtuple
+    from quant.live.gex import cash_open, futures_levels, last_close
+    B = namedtuple("B", "t close")
+    z = dict(symbol="$SPX", spot=7297.49, gamma_flip=7190.0, call_wall=7300.0, put_wall=7250.0)
+    bars = [B(datetime(2026, 11, 25, 15, 59, tzinfo=NY), 7196.75),   # Wednesday's close
+            B(datetime(2026, 11, 26, 12, 59, tzinfo=NY), 7240.00),   # Thanksgiving: futures trade, cash is closed
+            B(datetime(2026, 11, 27, 12, 59, tzinfo=NY), 7308.25),   # Friday's cash close, 13:00
+            B(datetime(2026, 11, 27, 13, 14, tzinfo=NY), 7310.00),   # futures trade 15 minutes longer
+            B(datetime(2026, 11, 30, 6, 59, tzinfo=NY), 7331.50)]
+    f = futures_levels(z, bars, datetime(2026, 11, 30, 7, 0, tzinfo=NY), "/ES")
+    assert f["fut_basis"] == 10.76 and f["fut_basis_at"].startswith("2026-11-27T12:59")
+    assert (f["fut_gamma_flip"], f["fut_call_wall"], f["fut_put_wall"]) == (7200.76, 7310.76, 7260.76)
+    assert last_close(datetime(2026, 11, 27, 14, 0, tzinfo=NY)) == datetime(2026, 11, 27, 13, 0)
+    assert last_close(datetime(2026, 11, 27, 9, 0, tzinfo=NY)) == datetime(2026, 11, 25, 16, 0)   # Thursday is a holiday
+    assert last_close(datetime(2026, 11, 25, 16, 0, tzinfo=NY)) == datetime(2026, 11, 25, 16, 0)
+    # Thanksgiving and Friday afternoon are not cash hours: a live reading there would pair /ES with a stale close
+    assert not cash_open(datetime(2026, 11, 26, 11, 0, tzinfo=NY)) and not cash_open(datetime(2026, 11, 27, 13, 30, tzinfo=NY))
+    assert cash_open(datetime(2026, 11, 27, 12, 59, tzinfo=NY)) and cash_open(datetime(2026, 11, 25, 15, 59, tzinfo=NY))
+    # Friday's close bar missing from the history: nothing, rather than Wednesday's
+    assert futures_levels(z, bars[:2] + bars[3:], datetime(2026, 11, 30, 7, 0, tzinfo=NY), "/ES") == {}
+
+
+def test_carry_judges_a_measured_basis():
+    from datetime import date
+    from quant.live.gex import carry_basis, check_basis, quarterly_expiries
+    assert quarterly_expiries(date(2026, 11, 30)) == [date(2026, 12, 18), date(2027, 3, 19)]
+    assert quarterly_expiries(date(2026, 12, 18)) == [date(2026, 12, 18), date(2027, 3, 19)]
+    assert quarterly_expiries(date(2027, 1, 4)) == [date(2027, 3, 19), date(2027, 6, 18)]
+    # 7,297.49 x 3% x 18 / 365 = 10.80; to March, 109 days: 65.38
+    assert carry_basis(7297.49, date(2026, 11, 30), "/ES") == [10.8, 65.38]
+    # bases measured from live prices in the saved runs are kept (ES 11-10 22.06, 11-25 13.4; NQ 11-10 97.12)
+    assert check_basis(22.06, 7549.94, date(2026, 11, 10), "/ES") == (22.06, None)
+    assert check_basis(13.4, 7132.5, date(2026, 11, 25), "/ES") == (13.4, None)
+    assert check_basis(97.12, 27907.63, date(2026, 11, 10), "/NQ") == (97.12, None)
+    # the -100.74 of 2026-11-30 is refused and the carry estimate used
+    b, why = check_basis(-100.74, 7297.49, date(2026, 11, 30), "/ES")
+    assert b == 10.8 and "-100.74" in why
+    # in the roll week the next contract's basis is accepted too, and is the estimate
+    assert check_basis(55.0, 7300.0, date(2026, 12, 11), "/ES") == (55.0, None)
+    assert check_basis(-40.0, 7300.0, date(2026, 12, 11), "/ES")[0] == carry_basis(7300.0, date(2026, 12, 11), "/ES")[1]
+
+
+def test_live_basis_readings_skip_outliers_instead_of_locking():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("gex_live_renew", Path(__file__).resolve().parents[1] / "bots" / "gex_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+    # a wrong start basis (-100.74) is replaced by the first live reading, not taken as an outlier
+    st = dict(basis=-100.74)
+    assert live.renew_basis(st, 10.9, 5.0) and st["basis"] == 10.9
+    # 2026-11-25 just after the open: 10.39, 14.89, then about 19.4. The last one is left out and the index stays
+    # live; the basis then follows the readings of the day (13.0-13.4)
+    st = dict(basis=18.91)
+    assert live.renew_basis(st, 10.39, 5.0) and live.renew_basis(st, 14.89, 5.0) and st["basis"] == 12.64
+    assert live.renew_basis(st, 19.4, 5.0) and st["basis"] == 12.64 and st["live_basis"] == 19.4
+    for r in (13.2, 13.4, 13.0, 13.3, 13.1, 13.4, 13.2):
+        assert live.renew_basis(st, r, 5.0)
+    assert 13.0 <= st["basis"] <= 13.4
+    # three outliers in a row: the index price is not live
+    assert live.renew_basis(st, 30.0, 5.0) and live.renew_basis(st, 30.0, 5.0)
+    assert not live.renew_basis(st, 30.0, 5.0)
+    assert live.OPEN_SETTLE.hour == 9 and live.OPEN_SETTLE.minute == 35

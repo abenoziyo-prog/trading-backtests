@@ -27,6 +27,8 @@ from datetime import datetime, time, timedelta
 import numpy as np
 import pandas as pd
 
+from quant.live.calendar import Calendar
+
 YEAR_MIN = 365 * 24 * 60
 COLS = ["put_call", "expiry", "dte", "strike", "open_interest", "volume", "iv", "gamma_schwab", "delta", "bid", "ask",
         "mark", "multiplier"]
@@ -226,9 +228,21 @@ def spot_of(chain: dict) -> float | None:
 FUTURE = {"$SPX": "/ES", "$NDX": "/NQ"}  # the future each index's levels are read on
 
 
+CAL = Calendar()
+
+
 def cash_open(now: datetime) -> bool:
-    """Regular index hours, 09:30-16:00 New York on a weekday (holidays are not known here)."""
-    return now.weekday() < 5 and time(9, 30) <= now.time() < time(16)
+    """Regular index hours: 09:30 New York to the close (16:00, 13:00 on an early-close day) of a trading day
+    (quant.live.calendar: NYSE holidays and early closes)."""
+    return CAL.is_trading_day(now.date()) and time(9, 30) <= now.time() < CAL.close_time(now.date())
+
+
+def last_close(now: datetime) -> datetime:
+    """The latest cash close at or before `now` (16:00, or 13:00 on an early-close day), naive New York time."""
+    d = now.date()
+    if not (CAL.is_trading_day(d) and now.time() >= CAL.close_time(d)):
+        d = CAL.previous_trading_day(d)
+    return datetime.combine(d, CAL.close_time(d))
 
 
 def futures_levels(z: dict, bars: list, now: datetime, future: str) -> dict:
@@ -237,7 +251,11 @@ def futures_levels(z: dict, bars: list, now: datetime, future: str) -> dict:
       cash open    basis = latest future price - the chain's index price (both live); a bar older than 5 minutes is
                    refused
       cash closed  the chain's index price is the last cash close, so the basis is taken at that close: the future's
-                   15:59 bar (it ends at 16:00) of the latest weekday that has one, minus the index price
+                   bar that ends at it (15:59, or 12:59 on an early-close day) of the last trading day, minus the
+                   index price. Holidays and early closes come from quant.live.calendar. (Before, the rule was "the
+                   15:59 bar of the latest weekday that has one": the day after Thanksgiving closes at 13:00 and has
+                   none, so on 2026-11-30 it paired Wednesday's /ES close 7,196.75 with Friday's SPX close 7,297.49,
+                   a basis of -100.74 instead of about +11.)
     Returns {} when the bars do not allow it. The basis moves a point or two during the day and steps at each
     quarterly roll, so the moved levels are zones, not exact prices."""
     spot = z.get("spot")
@@ -249,14 +267,8 @@ def futures_levels(z: dict, bars: list, now: datetime, future: str) -> dict:
             return {}
         ref, kind = last, "live"
     else:
-        day = now.date() if now.weekday() < 5 and now.time() >= time(16) else now.date() - timedelta(days=1)
-        at = {b.t.replace(tzinfo=None): b for b in bars if b.t.time() == time(15, 59)}
-        ref = None
-        for _ in range(6):
-            ref = at.get(datetime.combine(day, time(15, 59))) if day.weekday() < 5 else None
-            if ref:
-                break
-            day -= timedelta(days=1)
+        want = last_close(now) - timedelta(minutes=1)
+        ref = next((b for b in bars if b.t.replace(tzinfo=None) == want), None)
         if ref is None:
             return {}
         kind = "close"
@@ -267,6 +279,46 @@ def futures_levels(z: dict, bars: list, now: datetime, future: str) -> dict:
         if z.get(k) is not None and not pd.isna(z.get(k)):
             out["fut_" + k] = round(float(z[k]) + basis, 2)
     return out
+
+
+# Cost of carry of each future, a year: (interest - dividend yield) of its index, measured from the saved runs
+# (ES basis 2026-11-10..25: 2.9-3.3%; NQ 2026-11-10: 3.3%). Only used to judge a measured basis, see check_basis():
+# a wrong pairing of prices (a different day, a missed early close) is off by tens of points, carry by a few.
+CARRY = {"/ES": 0.030, "/NQ": 0.034}
+# How far a measured basis may sit from the carry estimate before it is taken as wrong (points). ES's carry estimate
+# is good to a few points (0.4% of carry a year x 7,300 x a quarter = 7 points at most); NQ moves about 3.5 times as
+# many points.
+CARRY_TOLERANCE = {"/ES": 15.0, "/NQ": 60.0}
+ROLL_DAYS = 8   # CME equity futures roll eight days before the quarterly expiry
+
+
+def quarterly_expiries(day, n: int = 2) -> list:
+    """The next `n` quarterly expiries (third Friday of March, June, September, December) on or after `day`."""
+    out, y, m = [], day.year, day.month
+    while len(out) < n:
+        if m % 3 == 0:
+            first = datetime(y, m, 1).date()
+            third = first + timedelta(days=(4 - first.weekday()) % 7 + 14)
+            if third >= day:
+                out.append(third)
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+def carry_basis(index_price: float, day, future: str) -> list[float]:
+    """Fair basis (future - index) of the expiring and the next quarterly contract on `day`: index x carry x days to
+    expiry / 365. Which of the two the broker's continuous symbol shows around the roll is not known here, so both."""
+    return [round(index_price * CARRY[future] * (e - day).days / 365.0, 2) for e in quarterly_expiries(day)]
+
+
+def check_basis(basis: float, index_price: float, day, future: str) -> tuple[float, str | None]:
+    """A measured basis, or the carry estimate when the measured one is too far from both contracts' fair basis.
+    Returns (basis, reason) with reason None when the measured basis is kept."""
+    fair = carry_basis(index_price, day, future)
+    if min(abs(basis - f) for f in fair) <= CARRY_TOLERANCE[future]:
+        return basis, None
+    front = fair[0] if (quarterly_expiries(day)[0] - day).days > ROLL_DAYS else fair[1]
+    return front, f"measured {basis:+.2f} is not near the carry estimate {front:+.2f}, which is used instead"
 
 
 def strike_table(c: pd.DataFrame, spot: float, asof: datetime) -> pd.DataFrame:

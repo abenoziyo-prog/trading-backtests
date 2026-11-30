@@ -764,6 +764,12 @@ def test_nq_map_from_ndx_one_future_per_run_and_shared_request_limit(tmp_path):
     assert live.runs_going(d, mine) == 2
     (d / ".run_es.pid").write_text("999999999")
     assert live.runs_going(d, mine) == 1 and not (d / ".run_es.pid").exists()
+    # ES and NQ both going: live_map.html frames both (ES left), nq_live_map.html stays NQ alone
+    (d / ".run_es.pid").write_text(str(os.getppid()))
+    assert live.futures_going(d, mine) == ["/ES", "/NQ"]
+    live.write_frames(d, "/NQ", ["$NDX"], live.futures_going(d, mine))
+    both, alone = (d / "live_map.html").read_text(), (d / "nq_live_map.html").read_text()
+    assert both.index("es_map.html") < both.index("nq_map.html") and "es_map.html" not in alone and "nq_map.html" in alone
 
     # an NDX chain (strikes every 10 points, about 25,000) on /NQ: levels + basis, notes in NQ-sized points
     rows = []

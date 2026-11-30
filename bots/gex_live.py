@@ -53,7 +53,7 @@ data/schwab/gex/live/live_map.html shows the map (with SPY, the two side by side
 
 NQ (--underlying NQ, or --symbols '$NDX' [QQQ]): the same loop and page for /NQ from the NDX 0DTE chain (NDX lists an
 expiry every weekday; the AM-settled monthly series is left out as for SPX). The page is nq_map.html, framed by
-nq_live_map.html. One run reads one future, so ES and NQ together are two runs, in two terminals. They share Schwab's
+nq_live_map.html; while ES and NQ runs are both going, live_map.html shows both side by side (reload it once). One run reads one future, so ES and NQ together are two runs, in two terminals. They share Schwab's
 request limit: each run notes itself in live/.run_<future>.pid and spends --rate divided by the number of runs going
 (rechecked every PEERS_EVERY seconds), so two runs take about twice as long per snapshot as one. The thresholds that
 are in points (the basis jump, the "what changed" notes) are larger for NQ: see UNDERLYINGS and gex_map.MOVES.
@@ -528,20 +528,37 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def runs_going(folder: Path, mine: Path | None = None) -> int:
-    """How many live-map runs share Schwab's request limit: the .run_*.pid files in `folder` whose process is alive
-    (a file left by a run that crashed is removed). At least 1: this run."""
-    n = 0
-    for f in folder.glob(".run_*.pid") if folder.exists() else []:
+def futures_going(folder: Path, mine: Path | None = None) -> list[str]:
+    """The futures of the live-map runs going now: the .run_<future>.pid files in `folder` whose process is alive
+    (a file left by a run that crashed is removed), this run's included."""
+    out = []
+    for f in sorted(folder.glob(".run_*.pid")) if folder.exists() else []:
         try:
             pid = int(f.read_text().strip())
         except (OSError, ValueError):
             continue
         if f == mine or pid_alive(pid):
-            n += 1
+            out.append("/" + f.name[len(".run_"):-len(".pid")].upper())
         else:
             f.unlink(missing_ok=True)
-    return max(1, n)
+    return out
+
+
+def runs_going(folder: Path, mine: Path | None = None) -> int:
+    """How many live-map runs share Schwab's request limit (at least 1: this run)."""
+    return max(1, len(futures_going(folder, mine)))
+
+
+def write_frames(folder: Path, future: str, symbols: list[str], going: list[str]) -> None:
+    """The run's own frame page (live_map.html for ES, nq_live_map.html for NQ) and, while ES and NQ runs are both
+    going, live_map.html with both: this run's maps and the other run's index map, ES first."""
+    own = [(SOURCES[s], s.strip("$")) for s in symbols]
+    write_frame(folder / setting(future, "frame"), own)
+    order = [u["future"] for u in UNDERLYINGS.values()]
+    others = [(f, next(s for s in INDEXES if SOURCES[s] == f).strip("$")) for f in dict.fromkeys(going)
+              if f != future and f in order]
+    if others:
+        write_frame(folder / UNDERLYINGS["ES"]["frame"], sorted(own + others, key=lambda m: order.index(m[0])))
 
 
 def main() -> None:
@@ -577,7 +594,8 @@ def main() -> None:
     if other.isdigit() and int(other) != os.getpid() and pid_alive(int(other)):
         sys.exit(f"a {future} map is already running (process {other}): stop it first")
     mine.write_text(str(os.getpid()))
-    ctl["peers"] = runs_going(mine.parent, mine)
+    going = futures_going(mine.parent, mine)
+    ctl["peers"] = max(1, len(going))
     if live is not None:
         threading.Thread(target=run_price_stream, args=(client, future, live, stop), daemon=True).start()
     runs = {sym: (Session(SOURCES[sym], 1.0, index=sym.strip("$")), {}) for sym in symbols}
@@ -596,7 +614,7 @@ def main() -> None:
 
     every = pace(1.0, False)
     page = snap.OUT / "live" / setting(future, "frame")
-    write_frame(page, [(SOURCES[sym], sym.strip("$")) for sym in symbols])
+    write_frames(page.parent, future, symbols, going)
     hh, mm = (int(x) for x in a.until.split(":"))
     shared = (f" (Schwab's limit shared by {ctl['peers']} map runs)" if ctl["peers"] > 1 else "")
     print(f"Live maps: {page}\nA snapshot every {every:.1f} seconds{shared}"
@@ -692,9 +710,11 @@ def main() -> None:
                     print(f"{datetime.now(NY):%H:%M:%S}  no 429 for {RECOVER_S:.0f} seconds: back to one snapshot every "
                           f"{pace(brake, on):.1f} seconds", flush=True)
                 if time.monotonic() - peers_at >= PEERS_EVERY:   # another map started or stopped: share the limit anew
-                    peers_at, n = time.monotonic(), runs_going(mine.parent, mine)
+                    peers_at, going = time.monotonic(), futures_going(mine.parent, mine)
+                    n = max(1, len(going))
                     if n != ctl["peers"]:
                         ctl["peers"] = n
+                        write_frames(page.parent, future, symbols, going)
                         print(f"{datetime.now(NY):%H:%M:%S}  {n} map run{'s' if n > 1 else ''} going: one snapshot every "
                               f"{pace(brake, on):.1f} seconds", flush=True)
                 every = pace(brake, on)

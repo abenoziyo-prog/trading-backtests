@@ -104,7 +104,8 @@ python bots/gex_live.py --open --underlying NQ   # the same map for NQ from the 
 
 NQ. `--underlying NQ` runs the same loop and page for `/NQ` from the NDX 0DTE chain (`$NDX`; NDX lists an expiry
 every weekday, and on the monthly Friday the AM-settled series is left out as for SPX). Open
-`data/schwab/gex/live/nq_live_map.html` (or `nq_map.html` alone); `--symbols '$NDX' QQQ` adds a QQQ map next to it.
+`data/schwab/gex/live/nq_live_map.html` (or `nq_map.html` alone). While ES and NQ runs are both going, `live_map.html`
+shows the two maps side by side, ES left (reload it once after the second run starts); `--symbols '$NDX' QQQ` adds a QQQ map next to it.
 Levels go onto `/NQ` by the NQ basis, taken the same way as the ES one. One run reads one future, so ES and NQ
 together are two runs in two terminals. They share Schwab's request limit: each run spends `--rate` divided by the
 number of map runs going (rechecked every 30 seconds), so with both running each takes about twice as long per

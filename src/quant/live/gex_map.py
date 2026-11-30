@@ -1,4 +1,4 @@
-"""Live ES dealer map: turns successive 0DTE chain snapshots into one HTML page that updates in place.
+"""Live dealer map (ES from SPX, NQ from NDX): turns successive 0DTE chain snapshots into one HTML page that updates in place.
 
 Session keeps the snapshots of one run and, for each new one, builds the page data: the levels moved onto the future
 (index: level + basis; ETF: strike x ratio), gamma / vanna / charm per strike, and what changed since the previous snapshot, about five minutes
@@ -21,6 +21,10 @@ TOP = 8              # strikes listed in the "what changed" table
 KEEP_S = 420         # seconds of snapshots kept for the "last 5 minutes" comparison (the first one is always kept)
 HIST = 480           # points drawn on the level history; a longer run is thinned evenly
 POLL_MS = 250        # how often the open page looks for new data
+# "what changed" notes: the least move worth a line, per future (flip and future in points, net gamma in $bn). NQ
+# moves about 3.5 times as many points as ES; NDX 0DTE open interest is a small fraction of SPX's, so its net gamma
+# is smaller too. The NQ figures are first settings, to be tuned on real runs.
+MOVES = {"/ES": dict(flip=3.0, fut=5.0, net=0.25), "/NQ": dict(flip=10.0, fut=20.0, net=0.05)}
 # page values shown with their change against the previous fetch
 DELTA_KEYS = ("futLast", "spot", "indexQuote", "flip", "callWall", "putWall", "cwSize", "pwSize", "net", "cg", "pg", "vex", "chx", "callVol", "putVol")
 
@@ -106,6 +110,7 @@ class Session:
     def notes(self, win: str) -> list[str]:
         """Plain sentences on what moved: against five minutes ago when the run is that old, and against the start."""
         cur = self.snaps[-1]
+        mv = MOVES.get(self.future, MOVES["/ES"])
         out: list[str] = []
         for label, old in (("in the last 5 minutes", self._back(5)), (f"since {self.snaps[0]['t']:%H:%M}", self.snaps[0] if len(self.snaps) > 1 else None)):
             if old is None or old is cur:
@@ -118,14 +123,14 @@ class Session:
                     out.append(f"{name} moved from {_lvl(old, key):,.2f} to {_lvl(cur, key):,.2f} {label}.")
             if z.get("gamma_flip") is not None and o.get("gamma_flip") is not None:
                 d = _lvl(cur, "gamma_flip") - _lvl(old, "gamma_flip")
-                if abs(d) >= 3:
+                if abs(d) >= mv["flip"]:
                     out.append(f"Gamma flip moved {d:+,.2f} points to {_lvl(cur, 'gamma_flip'):,.2f} {label}.")
             if z.get("net_gex") is not None and o.get("net_gex") is not None:
                 d = (z["net_gex"] - o["net_gex"]) / 1e9
-                if abs(d) >= 0.25:
+                if abs(d) >= mv["net"]:
                     out.append(f"Net gamma changed {d:+.2f}bn to {z['net_gex'] / 1e9:+.2f}bn {label}.")
             d = cur["fut"] - old["fut"]
-            if abs(d) >= 5:
+            if abs(d) >= mv["fut"]:
                 out.append(f"{self.future.lstrip(chr(47))} moved {d:+,.2f} points {label}.")
         seen, uniq = set(), []
         for s in out:

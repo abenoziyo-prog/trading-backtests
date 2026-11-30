@@ -431,8 +431,8 @@ def test_live_cycle_uses_three_read_only_requests_and_writes_the_page(tmp_path):
     js = (tmp_path / "live" / "es_map.data.js").read_text(encoding="utf-8")
     assert 'http-equiv="refresh"' not in page and "es_map.data.js" in page and "__DATA_JS__" not in page
     assert js.startswith("__gex({") and json.loads(js[6:-2])["M"]["snaps"] == 3
-    # only ES sources; the pace comes from the request budget: 2 requests per symbol and 1 for the future
-    assert sorted(live.SOURCES) == ["$SPX", "SPY"] and set(live.SOURCES.values()) == {"/ES"}
+    # ES from SPX / SPY, NQ from NDX / QQQ
+    assert live.SOURCES == {"$SPX": "/ES", "SPY": "/ES", "$NDX": "/NQ", "QQQ": "/NQ"} and live.INDEXES == ("$SPX", "$NDX")
     # the pace comes from the request budget: 1 request for the future and 1 per chain (2 when it has to be split)
     assert live.requests_per_cycle([{}]) == 2 and live.requests_per_cycle([{}, {"split": True}]) == 4
     assert round(live.interval(2, 110), 2) == 1.09 and round(live.interval(3, 110), 2) == 1.64
@@ -680,7 +680,7 @@ def test_previous_open_interest_fills_the_morning_before_it_is_published(tmp_pat
     t3 = datetime(2026, 11, 19, 10, 0, tzinfo=day)
     live.prior_oi(None, "$SPX", t3, state, tmp_path, chain("2026-11-19", 7.0))
     live.prior_oi(None, "$SPX", t3, state, tmp_path, chain("2026-11-19", 7.0))
-    assert len(calls) == 1                                                      # once a day
+    assert [x[1] for x in calls] == ["$SPX", "$NDX"]                            # once a day, the other index's too
     # a new run the next morning reads the oi/ file first
     assert live.find_oi(tmp_path, "$SPX", "2026-11-19", now).open_interest.sum() == 7 * 12
     assert live.find_oi(tmp_path, "$SPX", "2026-11-21", now) is None
@@ -727,3 +727,60 @@ def test_next_expiries_open_interest_covers_weekend_and_holiday(tmp_path, monkey
     # the nearest expiry wins as a stand-in; on a tie, the later one
     (tmp_path / "SPX_IDX_0DTE" / "oi" / "2026-11-30.parquet").unlink()
     assert live.nearest_oi(tmp_path, "$SPX", "2026-11-30")["stand_in"].iloc[0] == "2026-12-01"
+
+
+def test_nq_map_from_ndx_one_future_per_run_and_shared_request_limit(tmp_path):
+    """--underlying NQ maps /NQ from the NDX chain on the same page; ES and NQ are two runs that split the limit."""
+    import importlib.util
+    import os
+    from pathlib import Path
+    import pandas as pd
+    from quant.live.gex import strike_table, zero_dte
+    from quant.live.gex_map import MOVES, Session, page_name
+    spec = importlib.util.spec_from_file_location("gex_live_nq", Path(__file__).resolve().parents[1] / "bots/gex_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+
+    assert live.pick(None, None) == ("/ES", ["$SPX"])
+    assert live.pick("NQ", None) == ("/NQ", ["$NDX"]) and live.pick(None, ["$NDX", "QQQ"]) == ("/NQ", ["$NDX", "QQQ"])
+    for bad in ((None, ["$SPX", "$NDX"]), ("ES", ["$NDX"])):
+        try:
+            live.pick(*bad)
+            raise AssertionError(bad)
+        except SystemExit:
+            pass
+    assert live.setting("/NQ", "frame") == "nq_live_map.html" and live.setting("/ES", "frame") == "live_map.html"
+    assert live.setting("/NQ", "basis_jump") > live.setting("/ES", "basis_jump")
+    assert page_name("/NQ", "NDX") == "nq_map.html" and page_name("/NQ", "QQQ") == "nq_qqq_map.html"
+    assert live.oi_symbols("$NDX") == ["$NDX", "$SPX"] and live.oi_symbols("QQQ") == ["QQQ"]
+
+    # runs sharing the limit: live pid files count, a dead one is removed
+    d = tmp_path / "live"
+    d.mkdir()
+    mine = d / ".run_nq.pid"
+    mine.write_text(str(os.getpid()))
+    assert live.runs_going(d, mine) == 1
+    (d / ".run_es.pid").write_text(str(os.getppid()))
+    assert live.runs_going(d, mine) == 2
+    (d / ".run_es.pid").write_text("999999999")
+    assert live.runs_going(d, mine) == 1 and not (d / ".run_es.pid").exists()
+
+    # an NDX chain (strikes every 10 points, about 25,000) on /NQ: levels + basis, notes in NQ-sized points
+    rows = []
+    for k in range(24500, 25510, 10):
+        for side in ("CALL", "PUT"):
+            rows.append(dict(put_call=side, expiry="2026-11-30", dte=0, strike=float(k), open_interest=50.0 + (300 if k == 25200 and side == "CALL" else 0)
+                             + (300 if k == 24800 and side == "PUT" else 0), volume=5.0, iv=18.0, gamma_schwab=0.0, delta=0.5,
+                             bid=1.0, ask=1.1, mark=1.05, multiplier=100.0))
+    c = pd.DataFrame(rows)
+    t0 = datetime(2026, 11, 30, 10, 0, tzinfo=NY)
+    ses, basis = Session("/NQ", 1, index="NDX"), 110.0
+    d0 = ses.add(t0, zero_dte(c, 25000.0, t0, "$NDX"), strike_table(c, 25000.0, t0), 25110.0, basis, "test", 25000.0, 0.5)
+    assert d0["M"]["future"] == "/NQ" and d0["M"]["index"] == "NDX" and d0["M"]["thin"]   # thin NDX open interest is flagged
+    assert d0["M"]["callWall"] == 25200.0 and d0["M"]["putWall"] == 24800.0
+    t1 = t0 + timedelta(minutes=6)
+    d1 = ses.add(t1, zero_dte(c, 25008.0, t1, "$NDX"), strike_table(c, 25008.0, t1), 25118.0, basis, "test", 25008.0, 0.5)
+    assert not any("NQ moved" in n for n in d1["notes"])          # 8 points: noise on NQ (it would be a line on ES)
+    t2 = t1 + timedelta(minutes=6)
+    d2 = ses.add(t2, zero_dte(c, 25040.0, t2, "$NDX"), strike_table(c, 25040.0, t2), 25150.0, basis, "test", 25040.0, 0.5)
+    assert any("NQ moved +32.00 points" in n for n in d2["notes"]) and MOVES["/NQ"]["fut"] > MOVES["/ES"]["fut"]

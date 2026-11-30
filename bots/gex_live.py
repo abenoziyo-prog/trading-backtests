@@ -1,6 +1,7 @@
-"""Live ES dealer map: fetch the SPX 0DTE chain as fast as Schwab's request limit allows and update the page.
+"""Live dealer map: fetch the SPX (or NDX) 0DTE chain as fast as Schwab's request limit allows and update the page.
 
     python bots/gex_live.py --open                    # ES from SPX, about every 1.1 seconds until 16:15 New York
+    python bots/gex_live.py --open --underlying NQ    # the same map for NQ from NDX (a second terminal for both)
     python bots/gex_live.py --symbols '$SPX' SPY      # a second map from SPY: about every 1.6 seconds
     python bots/gex_live.py --open --stream           # /ES price from the quote stream: a snapshot about every 0.55 seconds
     python bots/gex_live.py --every 10                # slower
@@ -25,7 +26,7 @@ snapshot then costs one request and the budget gives one about every 0.58 second
 with the median of the last BASIS_KEEP basis readings, because one reading is noisy by a point or more. The Greeks
 are computed at the chain's index price at every snapshot, also at the ones where the real /ES price was asked for:
 /ES minus the median basis is off by that reading's noise. If the basis jumps by more than
-BASIS_JUMP points between two checks the index price is taken as not live and the loop goes back to asking every time.
+the basis jump of UNDERLYINGS (5 points on ES, 20 on NQ) between two checks the index price is taken as not live and the loop goes back to asking every time.
 --price-every-snapshot turns this off.
 
 --stream takes the /ES price from Schwab's quote stream instead of asking for it: the price is then the last trade at
@@ -49,6 +50,13 @@ the start. Start it before the open when possible. SPY has no basis: its strikes
 /ES / SPY, taken once at the start from SPY's newest 1-minute bar and the future's bar of the same minute.
 
 data/schwab/gex/live/live_map.html shows the map (with SPY, the two side by side). Open it once: it updates in place.
+
+NQ (--underlying NQ, or --symbols '$NDX' [QQQ]): the same loop and page for /NQ from the NDX 0DTE chain (NDX lists an
+expiry every weekday; the AM-settled monthly series is left out as for SPX). The page is nq_map.html, framed by
+nq_live_map.html. One run reads one future, so ES and NQ together are two runs, in two terminals. They share Schwab's
+request limit: each run notes itself in live/.run_<future>.pid and spends --rate divided by the number of runs going
+(rechecked every PEERS_EVERY seconds), so two runs take about twice as long per snapshot as one. The thresholds that
+are in points (the basis jump, the "what changed" notes) are larger for NQ: see UNDERLYINGS and gex_map.MOVES.
 """
 from __future__ import annotations
 
@@ -77,10 +85,15 @@ from quant.live.schwab_feed import LivePrice, ReadOnlyClient, history_bars, make
 NY = snap.NY
 REQUEST_LIMIT = 120  # requests a minute, as reported for Schwab's market-data API (schwabdev documentation, not Schwab's own)
 DEFAULT_RATE = 110   # what the loop spends of it
-SOURCES = {"$SPX": "/ES", "SPY": "/ES"}  # option chain -> the future its levels are read on
-ETFS = ("SPY",)
+SOURCES = {"$SPX": "/ES", "SPY": "/ES", "$NDX": "/NQ", "QQQ": "/NQ"}  # option chain -> the future its levels are read on
+ETFS = ("SPY", "QQQ")
+INDEXES = tuple(s for s in SOURCES if s not in ETFS)
+# --underlying: the default chain, the frame page and the points the basis may jump by between two checks before the
+# index price in the chain is taken as not live (NQ moves about 3.5 times as many points as ES for the same move)
+UNDERLYINGS = {"ES": dict(future="/ES", symbols=["$SPX"], frame="live_map.html", basis_jump=5.0),
+               "NQ": dict(future="/NQ", symbols=["$NDX"], frame="nq_live_map.html", basis_jump=20.0)}
+PEERS_EVERY = 30.0   # seconds between checks of how many runs share the request limit
 MAX_FLIGHT = 4       # snapshots whose answers may be awaited at the same time
-BASIS_JUMP = 5.0     # points: a larger change of the basis between two checks means the index price is not live
 BASIS_EVERY = 10.0   # seconds between requests for the future's price while it is derived from the live index price
 BASIS_KEEP = 60      # basis readings the levels' basis is the median of (60 x BASIS_EVERY = 10 minutes)
 RECOVER_S = 120.0    # seconds without a 429 before the loop takes back one step of a slowdown
@@ -270,6 +283,12 @@ def save_next_oi(client: ReadOnlyClient, symbol: str, now: datetime, out: Path) 
     return saved
 
 
+def oi_symbols(symbol: str) -> list[str]:
+    """Whose next expiries a run keeps once a day: its own chain's and, for an index, the other indexes' too, so that
+    the NQ map has levels before 06:30 also after days when only the ES map ran (and the other way round)."""
+    return [symbol] + ([s for s in INDEXES if s != symbol] if symbol in INDEXES else [])
+
+
 def prior_oi(client: ReadOnlyClient, symbol: str, now: datetime, state: dict, out: Path, c: pd.DataFrame) -> tuple[pd.DataFrame, str | None]:
     """Before Schwab has today's open interest: the chain with the saved one and the note the page shows. Once it
     has it: keep it for tomorrow (this expiry once, and in cash hours the next expiries once a day)."""
@@ -282,12 +301,13 @@ def prior_oi(client: ReadOnlyClient, symbol: str, now: datetime, state: dict, ou
             state["oi_kept"] = (exp, now.date())
         if cash_open(now) and state.get("next_oi") != now.date():
             state["next_oi"] = now.date()
-            try:
-                days = save_next_oi(client, symbol, now, out)
-                print(f"{now:%H:%M:%S}  {symbol}: open interest of the {', '.join(days)} expiries saved for the next mornings" if days else
-                      f"{now:%H:%M:%S}  {symbol}: no next expiry with open interest found", flush=True)
-            except Exception as exc:
-                print(f"{now:%H:%M:%S}  {symbol}: could not save the next expiry's open interest: {repr(exc)[:160]}", flush=True)
+            for sym in oi_symbols(symbol):
+                try:
+                    days = save_next_oi(client, sym, now, out)
+                    print(f"{now:%H:%M:%S}  {sym}: open interest of the {', '.join(days)} expiries saved for the next mornings" if days else
+                          f"{now:%H:%M:%S}  {sym}: no next expiry with open interest found", flush=True)
+                except Exception as exc:
+                    print(f"{now:%H:%M:%S}  {sym}: could not save the next expiry's open interest: {repr(exc)[:160]}", flush=True)
         return c, None
     if state.get("oi_for") != exp:
         saved = find_oi(out, symbol, exp, now)
@@ -477,10 +497,60 @@ def stream_status(on: bool, live: LivePrice) -> str:
     return "one request per snapshot while the stream connects"
 
 
+def pick(underlying: str | None, symbols: list[str] | None) -> tuple[str, list[str]]:
+    """The future of the run and its chains: --symbols when given (all read on one future), else --underlying's."""
+    if not symbols:
+        u = UNDERLYINGS[(underlying or "ES").upper()]
+        return u["future"], list(u["symbols"])
+    symbols = list(dict.fromkeys(symbols))
+    futures = {SOURCES[s] for s in symbols}
+    if len(futures) > 1:
+        raise SystemExit("one future per run: start ES (--underlying ES) and NQ (--underlying NQ) in two terminals")
+    future = futures.pop()
+    if underlying and UNDERLYINGS[underlying.upper()]["future"] != future:
+        raise SystemExit(f"--symbols {' '.join(symbols)} are read on {future}, not on {underlying.upper()}")
+    return future, symbols
+
+
+def setting(future: str, key: str):
+    return next(u[key] for u in UNDERLYINGS.values() if u["future"] == future)
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:   # someone else's process: alive
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def runs_going(folder: Path, mine: Path | None = None) -> int:
+    """How many live-map runs share Schwab's request limit: the .run_*.pid files in `folder` whose process is alive
+    (a file left by a run that crashed is removed). At least 1: this run."""
+    n = 0
+    for f in folder.glob(".run_*.pid") if folder.exists() else []:
+        try:
+            pid = int(f.read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if f == mine or pid_alive(pid):
+            n += 1
+        else:
+            f.unlink(missing_ok=True)
+    return max(1, n)
+
+
 def main() -> None:
     snap.load_env()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--symbols", nargs="+", default=["$SPX"], choices=sorted(SOURCES), help="shown left to right")
+    ap.add_argument("--underlying", type=str.upper, choices=sorted(UNDERLYINGS),
+                    help="ES (default): /ES from the SPX chain; NQ: /NQ from the NDX chain")
+    ap.add_argument("--symbols", nargs="+", choices=sorted(SOURCES),
+                    help="chains to map, shown left to right, all on one future (default: --underlying's index)")
     ap.add_argument("--rate", type=float, default=DEFAULT_RATE, help=f"requests a minute to spend (at most {REQUEST_LIMIT})")
     ap.add_argument("--every", type=float, default=0.0, help="seconds between snapshots; 0 (default) = as fast as --rate allows")
     ap.add_argument("--stream", action="store_true",
@@ -495,12 +565,19 @@ def main() -> None:
     for k in ("SCHWAB_API_KEY", "SCHWAB_APP_SECRET"):
         if not os.environ.get(k):
             sys.exit(f"{k} is not set. Add it to {ROOT / '.env'}")
-    symbols = list(dict.fromkeys(a.symbols))
+    future, symbols = pick(a.underlying, a.symbols)
     client = make_client(os.environ["SCHWAB_API_KEY"], os.environ["SCHWAB_APP_SECRET"], os.environ["SCHWAB_TOKEN_PATH"],
                          extra=ReadOnlyClient.MARKET_DATA)
-    future = SOURCES[symbols[0]]
+    jump = setting(future, "basis_jump")
     live, stop = (LivePrice() if a.stream else None), threading.Event()
-    ctl = dict(index=not a.price_every_snapshot, px_at=-1e9)
+    ctl = dict(index=not a.price_every_snapshot, px_at=-1e9, peers=1)
+    mine = snap.OUT / "live" / f".run_{future.strip('/').lower()}.pid"
+    mine.parent.mkdir(parents=True, exist_ok=True)
+    other = mine.read_text().strip() if mine.exists() else ""
+    if other.isdigit() and int(other) != os.getpid() and pid_alive(int(other)):
+        sys.exit(f"a {future} map is already running (process {other}): stop it first")
+    mine.write_text(str(os.getpid()))
+    ctl["peers"] = runs_going(mine.parent, mine)
     if live is not None:
         threading.Thread(target=run_price_stream, args=(client, future, live, stop), daemon=True).start()
     runs = {sym: (Session(SOURCES[sym], 1.0, index=sym.strip("$")), {}) for sym in symbols}
@@ -514,19 +591,20 @@ def main() -> None:
 
     def pace(brake: float, streamed: bool) -> float:   # the stream, or the index price, saves the price request of a snapshot
         free = streamed or from_index()
-        rate = a.rate - (60.0 / BASIS_EVERY if from_index() and not streamed else 0.0)
+        rate = a.rate / ctl["peers"] - (60.0 / BASIS_EVERY if from_index() and not streamed else 0.0)
         return min(60.0, brake * interval(requests_per_cycle(states()) - (1 if free else 0), rate, a.every))
 
     every = pace(1.0, False)
-    page = snap.OUT / "live" / "live_map.html"
+    page = snap.OUT / "live" / setting(future, "frame")
     write_frame(page, [(SOURCES[sym], sym.strip("$")) for sym in symbols])
     hh, mm = (int(x) for x in a.until.split(":"))
-    print(f"Live maps: {page}\nA snapshot every {every:.1f} seconds"
+    shared = (f" (Schwab's limit shared by {ctl['peers']} map runs)" if ctl["peers"] > 1 else "")
+    print(f"Live maps: {page}\nA snapshot every {every:.1f} seconds{shared}"
           + (f", {interval(len(symbols), a.rate, a.every):.2f} once the {future} price stream is connected" if live else "")
           + ". Open the page once, it updates in place. Ctrl-C stops.\n", flush=True)
     opened, printed, brake, done_at, streaming, stream_err, n_done, by_index = False, 0.0, 1.0, None, None, None, 0, False
     pending: list = []
-    next_at = quiet_from = time.monotonic()
+    next_at = quiet_from = peers_at = time.monotonic()
     try:
         with ThreadPoolExecutor(MAX_FLIGHT) as outer, ThreadPoolExecutor(MAX_FLIGHT * (len(symbols) + 1)) as inner:
             while True:
@@ -568,7 +646,7 @@ def main() -> None:
                         st = runs[imp[1]][1]
                         basis = round(px[0] - r["chains"][imp[1]][1], 2)
                         seen = st.setdefault("basis_seen", [])
-                        if seen and abs(basis - st["basis"]) > BASIS_JUMP:
+                        if seen and abs(basis - st["basis"]) > jump:
                             ctl["index"] = False   # the index price in the chain does not follow the market: do not rely on it
                             print(f"{r['now']:%H:%M:%S}  the basis read {basis - st['basis']:+.2f} points away from its usual value, so the "
                                   f"index price in the chain is not live: asking for the {future} price at every snapshot from now on", flush=True)
@@ -613,11 +691,22 @@ def main() -> None:
                     brake, quiet_from = ease(brake, time.monotonic() - quiet_from), time.monotonic()
                     print(f"{datetime.now(NY):%H:%M:%S}  no 429 for {RECOVER_S:.0f} seconds: back to one snapshot every "
                           f"{pace(brake, on):.1f} seconds", flush=True)
+                if time.monotonic() - peers_at >= PEERS_EVERY:   # another map started or stopped: share the limit anew
+                    peers_at, n = time.monotonic(), runs_going(mine.parent, mine)
+                    if n != ctl["peers"]:
+                        ctl["peers"] = n
+                        print(f"{datetime.now(NY):%H:%M:%S}  {n} map run{'s' if n > 1 else ''} going: one snapshot every "
+                              f"{pace(brake, on):.1f} seconds", flush=True)
                 every = pace(brake, on)
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
         stop.set()
+        try:
+            if mine.read_text().strip() == str(os.getpid()):
+                mine.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

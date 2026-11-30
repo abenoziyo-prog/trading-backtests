@@ -99,7 +99,25 @@ python bots/gex_live.py --symbols '$SPX' SPY     # a second map from SPY next to
 python bots/gex_live.py --open --stream          # /ES price from the quote stream: about every 0.55 seconds
 python bots/gex_live.py --every 10               # slower
 python bots/gex_live.py --verbose                # print every cycle (default: a status line every 15 seconds)
+python bots/gex_live.py --open --underlying NQ   # the same map for NQ from the NDX chain (second terminal for both)
 ```
+
+NQ. `--underlying NQ` runs the same loop and page for `/NQ` from the NDX 0DTE chain (`$NDX`; NDX lists an expiry
+every weekday, and on the monthly Friday the AM-settled series is left out as for SPX). Open
+`data/schwab/gex/live/nq_live_map.html` (or `nq_map.html` alone); `--symbols '$NDX' QQQ` adds a QQQ map next to it.
+Levels go onto `/NQ` by the NQ basis, taken the same way as the ES one. One run reads one future, so ES and NQ
+together are two runs in two terminals. They share Schwab's request limit: each run spends `--rate` divided by the
+number of map runs going (rechecked every 30 seconds), so with both running each takes about twice as long per
+snapshot (about 1.2 seconds in cash hours, 2.2 before the open). Things that differ on NQ:
+
+- NDX 0DTE open interest is small (about 6,500 contracts on 2026-11-10, against more than 300,000 on SPX), so the
+  page shows its thin-positioning warning and the walls rest on few contracts. Treat NQ levels as weaker than ES ones.
+- The same open interest gap applies: Schwab's API answers 0 until about 06:30 New York, and before that the map
+  uses the saved figure or a labelled stand-in, as on ES. Each index run (ES or NQ) saves the next three expiries of
+  both SPX and NDX once a day in cash hours, so the NQ map has a morning figure even after days when only ES ran.
+- Thresholds in points are larger: the basis may jump 20 points (ES 5) between two checks before the index price is
+  taken as not live, and the "What changed" notes need a 10 point flip move, a 20 point NQ move or a 0.05bn net gamma
+  change (ES 3, 5 and 0.25bn). The NQ figures are first settings, to be tuned on real runs.
 
 Open `data/schwab/gex/live/live_map.html` once. The page does not reload: it looks for new data four times a second
 and redraws in place, so scroll position, toggles and the open table stay as they are. With SPY there are two maps

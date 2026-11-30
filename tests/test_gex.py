@@ -666,12 +666,13 @@ def test_previous_open_interest_fills_the_morning_before_it_is_published(tmp_pat
     assert filled.volume.equals(today.volume)                                   # live volume is kept
     assert live.with_prior_oi(chain("2026-11-19", 5.0), saved).open_interest.sum() == 5 * 12   # a live figure wins
     assert "06:30" in live.oi_note(saved) and "Wed 18 Nov 16:14" in live.oi_note(saved)
+    assert "none is saved" in live.oi_note(None) and "06:30" in live.oi_note(None)
 
     # prior_oi: before 06:30 the saved figure and a note; once Schwab has it, it is kept for tomorrow and no note
     state, calls = {}, []
-    monkeypatch.setattr(live, "save_next_oi", lambda *a: calls.append(a) or "2026-11-20")
+    monkeypatch.setattr(live, "save_next_oi", lambda *a: calls.append(a) or ["2026-11-20"])
     c, note = live.prior_oi(None, "$SPX", now, state, tmp_path, today)
-    assert c.open_interest.sum() == 1200 and note and "previous publication" in note
+    assert c.open_interest.sum() == 1200 and note and "saved Wed 18 Nov 16:14" in note
     t2 = datetime(2026, 11, 19, 6, 31, tzinfo=day)
     c2, note2 = live.prior_oi(None, "$SPX", t2, state, tmp_path, chain("2026-11-19", 7.0))
     assert note2 is None and c2.open_interest.sum() == 7 * 12 and calls == []   # not cash hours: no next-expiry request
@@ -683,3 +684,46 @@ def test_previous_open_interest_fills_the_morning_before_it_is_published(tmp_pat
     # a new run the next morning reads the oi/ file first
     assert live.find_oi(tmp_path, "$SPX", "2026-11-19", now).open_interest.sum() == 7 * 12
     assert live.find_oi(tmp_path, "$SPX", "2026-11-21", now) is None
+    # nothing saved for the expiry: the nearest saved expiry stands in, matched by strike, and the page says so
+    c3, note3 = live.prior_oi(None, "$SPX", now, {}, tmp_path, chain("2026-11-23", 0.0))
+    assert c3.open_interest.sum() == 7 * 12 and "STAND-IN" in note3 and "Thu 19 Nov expiry" in note3
+    assert (c3.expiry == "2026-11-23").all()                                    # still today's contracts
+    # nothing saved at all: unchanged chain and a line saying why it is blank
+    c4, note4 = live.prior_oi(None, "$SPX", now, {}, tmp_path / "empty", chain("2026-11-23", 0.0))
+    assert c4.open_interest.sum() == 0 and "none is saved" in note4
+
+
+def test_next_expiries_open_interest_covers_weekend_and_holiday(tmp_path, monkeypatch):
+    """Wed 25 Nov 2026: Thursday is a holiday (no chain), so the three saved expiries are Fri 27, Mon 30, Tue 1."""
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("gex_live", Path(__file__).resolve().parents[1] / "bots/gex_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+    import pandas as pd
+
+    asked = []
+
+    def fetch_side(client, symbol, day, ct):
+        asked.append(str(day))
+        if str(day) == "2026-11-26":
+            return pd.DataFrame(), None
+        return pd.DataFrame([dict(put_call=s, expiry=str(day), strike=7400.0, open_interest=50.0) for s in ("CALL", "PUT")]), 7400.0
+
+    import sys
+    import types
+    fake = types.ModuleType("schwab.client")
+    fake.Client = types.SimpleNamespace(Options=types.SimpleNamespace(ContractType=types.SimpleNamespace(ALL="ALL")))
+    monkeypatch.setitem(sys.modules, "schwab", types.ModuleType("schwab"))
+    monkeypatch.setitem(sys.modules, "schwab.client", fake)
+    monkeypatch.setattr(live.snap, "fetch_side", fetch_side)
+    now = datetime(2026, 11, 25, 10, 0, tzinfo=live.snap.NY)
+    assert live.save_next_oi(None, "$SPX", now, tmp_path) == ["2026-11-27", "2026-11-30", "2026-12-01"]
+    assert asked == ["2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"]          # no weekend requests
+    monday = datetime(2026, 11, 30, 6, 5, tzinfo=live.snap.NY)
+    saved = live.find_oi(tmp_path, "$SPX", "2026-11-30", monday)
+    assert saved.open_interest.sum() == 100 and "Wed 25 Nov 10:00" in live.oi_note(saved)
+    assert "STAND-IN" not in live.oi_note(saved)
+    # the nearest expiry wins as a stand-in; on a tie, the later one
+    (tmp_path / "SPX_IDX_0DTE" / "oi" / "2026-11-30.parquet").unlink()
+    assert live.nearest_oi(tmp_path, "$SPX", "2026-11-30")["stand_in"].iloc[0] == "2026-12-01"

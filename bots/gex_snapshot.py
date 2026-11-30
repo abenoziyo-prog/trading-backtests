@@ -187,7 +187,7 @@ def describe(z: dict) -> str:
              f"  largest put OI    {top('put')}",
              f"  total OI          calls {z.get('call_oi', 0):,}   puts {z.get('put_oi', 0):,}"]
     if z.get("fut_basis") is not None:
-        when = "live, index and future now" if z["fut_basis_kind"] == "live" else f"at the cash close, {z['fut_basis_at'][:10]} 16:00"
+        when = "live, index and future now" if z["fut_basis_kind"] == "live" else f"at the cash close, {z['fut_basis_at'][:10]} {(datetime.fromisoformat(z['fut_basis_at']) + timedelta(minutes=1)):%H:%M}"
         lv = "   ".join(f"{n} {z[k]:,.2f}" for n, k in (("flip", "fut_gamma_flip"), ("call wall", "fut_call_wall"),
                                                          ("put wall", "fut_put_wall")) if z.get(k) is not None)
         lines += [f"  on {z['fut_symbol']:<14} last {z['fut_last']:,.2f}   basis {z['fut_basis']:+,.2f} ({when})", f"    levels          {lv}"]

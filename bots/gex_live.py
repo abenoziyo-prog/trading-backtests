@@ -69,6 +69,7 @@ import time
 import webbrowser
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 
 import pandas as pd
@@ -78,7 +79,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "bots"))
 
 import gex_snapshot as snap  # noqa: E402
-from quant.live.gex import cash_open, futures_levels, strike_table, zero_dte  # noqa: E402
+from quant.live.gex import cash_open, check_basis, futures_levels, strike_table, zero_dte  # noqa: E402
 from quant.live.gex_map import Session, page_name, write, write_frame  # noqa: E402
 from quant.live.schwab_feed import LivePrice, ReadOnlyClient, history_bars, make_client, run_price_stream  # noqa: E402
 
@@ -96,6 +97,9 @@ PEERS_EVERY = 30.0   # seconds between checks of how many runs share the request
 MAX_FLIGHT = 4       # snapshots whose answers may be awaited at the same time
 BASIS_EVERY = 10.0   # seconds between requests for the future's price while it is derived from the live index price
 BASIS_KEEP = 60      # basis readings the levels' basis is the median of (60 x BASIS_EVERY = 10 minutes)
+OPEN_SETTLE = dtime(9, 35)   # no basis readings before this: in the first minutes the index is computed from stocks
+                             # that have not all opened yet (2026-11-25: readings 10.4 to 19.4 in 30 seconds)
+MAX_OUTLIERS = 3     # basis readings in a row further than the basis jump from the basis before the index price is not trusted
 RECOVER_S = 120.0    # seconds without a 429 before the loop takes back one step of a slowdown
 OI_LOOKBACK = 5      # days of saved snapshots searched for an earlier open interest of today's expiry
 NEXT_OI_EXPIRIES = 3  # upcoming expiries whose open interest is kept each day, so a weekend, holiday or skipped day is covered
@@ -116,13 +120,37 @@ def last_price(client: ReadOnlyClient, future: str, now: datetime) -> tuple[floa
 
 
 def start_basis(client: ReadOnlyClient, future: str, index_price: float, now: datetime) -> tuple[float, str]:
-    """The basis for the run and a short description of where it comes from (see the module text)."""
+    """The basis for the run and a short description of where it comes from (see the module text). A basis far from
+    what carry allows (check_basis) is replaced by the carry estimate until the first live reading after OPEN_SETTLE."""
     lv = futures_levels(dict(spot=index_price), history_bars(client, future, now - timedelta(days=5), now), now, future)
     if not lv:
         raise ValueError(f"no usable {future} bar for the basis")
+    at = datetime.fromisoformat(lv["fut_basis_at"]) + timedelta(minutes=1)   # a bar's start + 1 minute = its end
     note = (f"live at the start, {now:%H:%M} New York" if lv["fut_basis_kind"] == "live"
-            else f"at the cash close, {lv['fut_basis_at'][:10]} 16:00")
-    return float(lv["fut_basis"]), note
+            else f"at the cash close, {at:%Y-%m-%d %H:%M}")
+    basis, why = check_basis(float(lv["fut_basis"]), index_price, now.date(), future)
+    if why:
+        print(f"{now:%H:%M:%S}  {future} basis {why}", flush=True)
+        note = f"carry estimate ({why}); renewed from live prices after {OPEN_SETTLE:%H:%M}"
+    return basis, note
+
+
+def renew_basis(st: dict, reading: float, jump: float) -> bool:
+    """Take one live basis reading (future - the chain's index price) into `st`. A reading more than `jump` points
+    from the current basis is left out; MAX_OUTLIERS of them in a row mean the index price in the chain does not
+    follow the market, and False is returned (the caller then asks for the future's price at every snapshot). The
+    first reading of the run is taken as it is: it replaces the start basis, which may be from the last close.
+    (Before, the first outlier turned the index price off for the day and was still counted: on 2026-11-25 the
+    readings 10.39, 14.89 and about 19.4 in the first 30 seconds after the open left the basis at 14.88 all day,
+    1.5 points above the 13.0-13.4 the prices showed.)"""
+    seen = st.setdefault("basis_seen", [])
+    st["live_basis"] = reading
+    if seen and abs(reading - st["basis"]) > jump:
+        st["outliers"] = st.get("outliers", 0) + 1
+        return st["outliers"] < MAX_OUTLIERS
+    st["outliers"] = 0
+    st["basis"] = steady_basis(seen, reading)
+    return True
 
 
 def start_ratio(client: ReadOnlyClient, future: str, etf: str, now: datetime) -> tuple[float, str]:
@@ -660,17 +688,16 @@ def main() -> None:
                     imp = implied_price(runs, r["chains"])
                     if px is None and not r["asked"] and imp:      # between two price checks: index price + basis
                         px = (round(imp[0], 2), r["now"])
-                    elif px is not None and imp and ctl["index"] and cash_open(r["now"]):   # a real price: renew the basis
+                    elif (px is not None and imp and ctl["index"] and cash_open(r["now"])
+                          and r["now"].time() >= OPEN_SETTLE):   # a real price: renew the basis
                         st = runs[imp[1]][1]
                         basis = round(px[0] - r["chains"][imp[1]][1], 2)
-                        seen = st.setdefault("basis_seen", [])
-                        if seen and abs(basis - st["basis"]) > jump:
+                        if not renew_basis(st, basis, jump):
                             ctl["index"] = False   # the index price in the chain does not follow the market: do not rely on it
-                            print(f"{r['now']:%H:%M:%S}  the basis read {basis - st['basis']:+.2f} points away from its usual value, so the "
-                                  f"index price in the chain is not live: asking for the {future} price at every snapshot from now on", flush=True)
-                        st["live_basis"] = basis
-                        st["basis"] = steady_basis(seen, basis)
-                        st["note"] = (f"middle of the last {len(seen)} checks, one every {BASIS_EVERY:.0f} seconds; "
+                            print(f"{r['now']:%H:%M:%S}  the basis read {basis - st['basis']:+.2f} points away from its usual value "
+                                  f"{MAX_OUTLIERS} times in a row, so the index price in the chain is not live: asking for the "
+                                  f"{future} price at every snapshot from now on", flush=True)
+                        st["note"] = (f"middle of the last {len(st['basis_seen'])} checks, one every {BASIS_EVERY:.0f} seconds; "
                                       f"between checks {future} is the index plus this basis")
                     for sym, chain in r["chains"].items():
                         ses, state = runs[sym]

@@ -971,3 +971,20 @@ def test_ndx_volume_zero_before_the_open_is_explained():
     pre, cash = datetime(2026, 12, 1, 8, 29, tzinfo=NY), datetime(2026, 12, 1, 9, 30, tzinfo=NY)
     assert "09:30" in vol_note("NDX", pre, 0) and "QQQ" in vol_note("QQQ", pre, 0)
     assert vol_note("SPX", pre, 0) is None and vol_note("NDX", pre, 12) is None and vol_note("NDX", cash, 0) is None
+
+
+def test_chain_probe_reports_roots_and_volume_before_our_filter():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("chain_probe", Path(__file__).resolve().parents[1] / "bots/chain_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    o = lambda sym, v, st: dict(symbol=sym, totalVolume=v, openInterest=10, bid=1.0, ask=1.2, last=1.1, settlementType=st,  # noqa: E731
+                                tradeTimeInLong=1764595740000 if v else 0, quoteTimeInLong=1764595740000,
+                                expirationDate="2026-12-01", daysToExpiration=0, strikePrice=25000.0, volatility=20.0)
+    chain = {"status": "SUCCESS", "underlyingPrice": 25000.0,
+             "callExpDateMap": {"2026-12-01:0": {"25000.0": [o("NDXP  261201C25000000", 7, "P"), o("NDX   261201C25000000", 0, "A")]}},
+             "putExpDateMap": {}}
+    out = probe.report(chain, "$NDX")
+    assert "root NDXP  settlement P: 1 contracts, volume 7" in out and "root NDX   settlement A" in out
+    assert "after our filter (AM-settled removed) and field mapping: 1 contracts, volume 7" in out

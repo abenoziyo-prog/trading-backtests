@@ -177,19 +177,53 @@ def page_name(future: str, index: str = "") -> str:
 
 
 def write_frame(path: Path, maps: list[tuple[str, str]]) -> None:
-    """One page that shows the maps, given as (future, index), two to a row: the first on the left. Each updates itself."""
-    panes = "".join(f'<iframe src="{page_name(f, i)}" title="{f.strip("/")} dealer map from {i}"></iframe>' for f, i in maps)
+    """One page that shows the maps, given as (future, index), two to a row: the first on the left. Each updates itself.
+    With more than one map, a bar on top shows them all side by side or one at a time, full width (the choice is kept
+    in the browser; the buttons also answer the keys 0 for all and 1, 2, ... for one)."""
+    names = [f"{f.strip('/')}" + ("" if i.upper() in ("SPX", "NDX") else f" ({i})") for f, i in maps]
+    panes = "".join(f'<iframe src="{page_name(f, i)}" title="{f.strip("/")} dealer map from {i}" data-n="{n}"></iframe>'
+                    for n, (f, i) in enumerate(maps, 1))
     title = " and ".join(dict.fromkeys(f.strip("/") for f, _ in maps))
+    many = len(maps) > 1
+    bar = ("" if not many else '<nav class="bar" aria-label="Maps shown">'
+           + '<button type="button" data-show="0">Side by side</button>'
+           + "".join(f'<button type="button" data-show="{n}">{name}</button>' for n, name in enumerate(names, 1))
+           + "</nav>")
+    script = ("" if not many else """<script>
+(function(){
+  var KEY = "gexFrameShow", panes = document.querySelector(".panes"), btns = document.querySelectorAll(".bar button");
+  function show(n){
+    n = String(n || "0");
+    if (!document.querySelector('.bar button[data-show="' + n + '"]')) n = "0";
+    panes.dataset.show = n;
+    document.querySelectorAll(".panes iframe").forEach(function(f){ f.hidden = n !== "0" && f.dataset.n !== n; });
+    btns.forEach(function(b){ b.setAttribute("aria-pressed", b.dataset.show === n ? "true" : "false"); });
+    try { localStorage.setItem(KEY, n); } catch (e) {}
+  }
+  btns.forEach(function(b){ b.addEventListener("click", function(){ show(b.dataset.show); }); });
+  document.addEventListener("keydown", function(e){ if (/^[0-9]$/.test(e.key)) show(e.key); });
+  var saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (e) {}
+  show(saved);
+})();
+</script>""")
+    cols = "1fr 1fr" if many else "1fr"
+    top = "calc(100vh - 34px)" if many else "100vh"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} dealer maps (live)</title>
 <style>
-html,body{{margin:0;height:100%;background:#f6f6f4}}
-@media (prefers-color-scheme:dark){{html,body{{background:#111110}}}}
-.panes{{display:grid;grid-template-columns:{"1fr 1fr" if len(maps) > 1 else "1fr"};gap:1px;background:#8a898455}}
-iframe{{width:100%;min-width:0;height:100vh;border:0;background:#f6f6f4;display:block}}
-@media (prefers-color-scheme:dark){{iframe{{background:#111110}}}}
+:root{{--bg:#f6f6f4;--ink:#1f1f1d;--line:#8a898455;--on:#1f1f1d;--onink:#f6f6f4}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#111110;--ink:#e8e7e3;--on:#e8e7e3;--onink:#111110}}}}
+html,body{{margin:0;height:100%;background:var(--bg);color:var(--ink);font:13px/1.2 system-ui,sans-serif}}
+.bar{{display:flex;gap:6px;align-items:center;height:34px;box-sizing:border-box;padding:4px 8px;border-bottom:1px solid var(--line)}}
+.bar button{{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;padding:3px 10px;cursor:pointer}}
+.bar button[aria-pressed=true]{{background:var(--on);color:var(--onink);border-color:var(--on)}}
+.panes{{display:grid;grid-template-columns:{cols};gap:1px;background:var(--line)}}
+.panes:not([data-show="0"]){{grid-template-columns:1fr}}
+iframe{{width:100%;min-width:0;height:{top};border:0;background:var(--bg);display:block}}
+iframe[hidden]{{display:none}}
 @media (max-width:900px){{.panes{{grid-template-columns:1fr}}iframe{{height:92vh}}}}
-</style></head><body><div class="panes">{panes}</div></body></html>
+</style></head><body>{bar}<div class="panes" data-show="0">{panes}</div>{script}</body></html>
 """, encoding="utf-8")

@@ -94,20 +94,26 @@ browser:
 
 ```bash
 cd ~/trading-backtests && source .venv/bin/activate
+python bots/gex_live.py --open --underlying BOTH # ES and NQ in one terminal, both on one page (live_map.html)
 python bots/gex_live.py --open                   # ES from SPX, about every 1.1 seconds until 16:15 New York; Ctrl-C stops
 python bots/gex_live.py --symbols '$SPX' SPY     # a second map from SPY next to it: about every 1.6 seconds
 python bots/gex_live.py --open --stream          # /ES price from the quote stream: about every 0.55 seconds
 python bots/gex_live.py --every 10               # slower
 python bots/gex_live.py --verbose                # print every cycle (default: a status line every 15 seconds)
-python bots/gex_live.py --open --underlying NQ   # the same map for NQ from the NDX chain (second terminal for both)
+python bots/gex_live.py --open --underlying NQ   # the same map for NQ from the NDX chain, alone
 ```
 
 NQ. `--underlying NQ` runs the same loop and page for `/NQ` from the NDX 0DTE chain (`$NDX`; NDX lists an expiry
 every weekday, and on the monthly Friday the AM-settled series is left out as for SPX). Open
 `data/schwab/gex/live/nq_live_map.html` (or `nq_map.html` alone). While ES and NQ runs are both going, `live_map.html`
 shows the two maps side by side, ES left (reload it once after the second run starts); `--symbols '$NDX' QQQ` adds a QQQ map next to it.
-Levels go onto `/NQ` by the NQ basis, taken the same way as the ES one. One run reads one future, so ES and NQ
-together are two runs in two terminals. They share Schwab's request limit: each run spends `--rate` divided by the
+Levels go onto `/NQ` by the NQ basis, taken the same way as the ES one.
+
+ES and NQ on one page from one command: `--underlying BOTH` runs both loops in one process (one terminal, one Ctrl-C)
+and opens `live_map.html`, which shows the two maps side by side or one at a time, full width: the buttons on top
+(Side by side, ES, NQ) or the keys 0, 1 and 2; the choice is kept by the browser. Each future keeps its own basis, open
+interest and thresholds. It cannot be combined with `--symbols` or `--stream`. Running them as two terminals
+(`--underlying ES` and `--underlying NQ`) still works and gives the same page. Either way they share Schwab's request limit: each run spends `--rate` divided by the
 number of map runs going (rechecked every 30 seconds), so with both running each takes about twice as long per
 snapshot (about 1.2 seconds in cash hours, 2.2 before the open). Things that differ on NQ:
 

@@ -1,7 +1,8 @@
 """Live dealer map: fetch the SPX (or NDX) 0DTE chain as fast as Schwab's request limit allows and update the page.
 
+    python bots/gex_live.py --open --underlying BOTH  # ES and NQ in one terminal, both on one page (live_map.html)
     python bots/gex_live.py --open                    # ES from SPX, about every 1.1 seconds until 16:15 New York
-    python bots/gex_live.py --open --underlying NQ    # the same map for NQ from NDX (a second terminal for both)
+    python bots/gex_live.py --open --underlying NQ    # the same map for NQ from NDX alone
     python bots/gex_live.py --symbols '$SPX' SPY      # a second map from SPY: about every 1.6 seconds
     python bots/gex_live.py --open --stream           # /ES price from the quote stream: a snapshot about every 0.55 seconds
     python bots/gex_live.py --every 10                # slower
@@ -53,7 +54,13 @@ data/schwab/gex/live/live_map.html shows the map (with SPY, the two side by side
 
 NQ (--underlying NQ, or --symbols '$NDX' [QQQ]): the same loop and page for /NQ from the NDX 0DTE chain (NDX lists an
 expiry every weekday; the AM-settled monthly series is left out as for SPX). The page is nq_map.html, framed by
-nq_live_map.html; while ES and NQ runs are both going, live_map.html shows both side by side (reload it once). One run reads one future, so ES and NQ together are two runs, in two terminals. They share Schwab's
+nq_live_map.html; while ES and NQ runs are both going, live_map.html shows both, side by side or one at a time
+(the buttons on top, or the keys 0, 1 and 2; reload it once).
+
+ES and NQ together: --underlying BOTH runs the two in one process (one terminal, one Ctrl-C, one page: live_map.html),
+each future in its own loop with its own basis, open interest and thresholds, exactly as two separate runs would. It
+cannot be combined with --symbols or --stream. Two terminals (--underlying ES and --underlying NQ) still work. Either
+way the runs share Schwab's
 request limit: each run notes itself in live/.run_<future>.pid and spends --rate divided by the number of runs going
 (rechecked every PEERS_EVERY seconds), so two runs take about twice as long per snapshot as one. The thresholds that
 are in points (the basis jump, the "what changed" notes) are larger for NQ: see UNDERLYINGS and gex_map.MOVES.
@@ -589,44 +596,44 @@ def write_frames(folder: Path, future: str, symbols: list[str], going: list[str]
         write_frame(folder / UNDERLYINGS["ES"]["frame"], sorted(own + others, key=lambda m: order.index(m[0])))
 
 
-def main() -> None:
-    snap.load_env()
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--underlying", type=str.upper, choices=sorted(UNDERLYINGS),
-                    help="ES (default): /ES from the SPX chain; NQ: /NQ from the NDX chain")
-    ap.add_argument("--symbols", nargs="+", choices=sorted(SOURCES),
-                    help="chains to map, shown left to right, all on one future (default: --underlying's index)")
-    ap.add_argument("--rate", type=float, default=DEFAULT_RATE, help=f"requests a minute to spend (at most {REQUEST_LIMIT})")
-    ap.add_argument("--every", type=float, default=0.0, help="seconds between snapshots; 0 (default) = as fast as --rate allows")
-    ap.add_argument("--stream", action="store_true",
-                    help="take the future's price from Schwab's quote stream instead of one request per snapshot")
-    ap.add_argument("--price-every-snapshot", action="store_true",
-                    help="ask for the future's price at every snapshot also in cash hours (default then: every 10 seconds, "
-                         "with the live index price from the chain in between)")
-    ap.add_argument("--until", default="16:15", help="New York time to stop at (HH:MM)")
-    ap.add_argument("--open", action="store_true", help="open the page in the browser after the first snapshot")
-    ap.add_argument("--verbose", action="store_true", help="print every cycle (default: a status line every 15 seconds)")
-    a = ap.parse_args()
-    for k in ("SCHWAB_API_KEY", "SCHWAB_APP_SECRET"):
-        if not os.environ.get(k):
-            sys.exit(f"{k} is not set. Add it to {ROOT / '.env'}")
-    future, symbols = pick(a.underlying, a.symbols)
-    client = make_client(os.environ["SCHWAB_API_KEY"], os.environ["SCHWAB_APP_SECRET"], os.environ["SCHWAB_TOKEN_PATH"],
-                         extra=ReadOnlyClient.MARKET_DATA)
+SOLO = threading.Lock()   # held by a snapshot sent while the token is near its renewal, across the runs of one process
+
+
+def solo(fn, *args):
+    """`fn(*args)` while no other run of this process sends: the token renewal must happen in one request alone."""
+    with SOLO:
+        return fn(*args)
+
+
+def jobs_for(underlying: str | None, symbols: list[str] | None) -> list[tuple[str, list[str]]]:
+    """The runs of this process as (future, chains): one, or ES and NQ for --underlying BOTH (one process, one page)."""
+    if (underlying or "").upper() == "BOTH":
+        if symbols:
+            raise SystemExit("--underlying BOTH maps SPX on ES and NDX on NQ: leave out --symbols")
+        return [(u["future"], list(u["symbols"])) for u in UNDERLYINGS.values()]
+    return [pick(underlying, symbols)]
+
+
+def pid_file(future: str) -> Path:
+    return snap.OUT / "live" / f".run_{future.strip('/').lower()}.pid"
+
+
+def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: threading.Event, open_page: Path | None,
+        tag: str = "") -> None:
+    """One future's loop until --until or `halt`. `open_page` is the page --open opens after the first snapshot (None:
+    this run does not open one). `tag` starts the run's own terminal lines when several runs share the terminal."""
+    mine = pid_file(future)
     jump = setting(future, "basis_jump")
-    live, stop = (LivePrice() if a.stream else None), threading.Event()
+    live = LivePrice() if a.stream else None
     ctl = dict(index=not a.price_every_snapshot, px_at=-1e9, peers=1)
-    mine = snap.OUT / "live" / f".run_{future.strip('/').lower()}.pid"
-    mine.parent.mkdir(parents=True, exist_ok=True)
-    other = mine.read_text().strip() if mine.exists() else ""
-    if other.isdigit() and int(other) != os.getpid() and pid_alive(int(other)):
-        sys.exit(f"a {future} map is already running (process {other}): stop it first")
-    mine.write_text(str(os.getpid()))
     going = futures_going(mine.parent, mine)
     ctl["peers"] = max(1, len(going))
     if live is not None:
-        threading.Thread(target=run_price_stream, args=(client, future, live, stop), daemon=True).start()
+        threading.Thread(target=run_price_stream, args=(client, future, live, halt), daemon=True).start()
     runs = {sym: (Session(SOURCES[sym], 1.0, index=sym.strip("$")), {}) for sym in symbols}
+
+    def say(text: str) -> None:
+        print(tag + text, flush=True)
 
     def states() -> list[dict]:
         return [st for _, st in runs.values()]
@@ -645,115 +652,181 @@ def main() -> None:
     write_frames(page.parent, future, symbols, going)
     hh, mm = (int(x) for x in a.until.split(":"))
     shared = (f" (Schwab's limit shared by {ctl['peers']} map runs)" if ctl["peers"] > 1 else "")
-    print(f"Live maps: {page}\nA snapshot every {every:.1f} seconds{shared}"
-          + (f", {interval(len(symbols), a.rate, a.every):.2f} once the {future} price stream is connected" if live else "")
-          + ". Open the page once, it updates in place. Ctrl-C stops.\n", flush=True)
+    say(f"{future} map: {page}\n{tag}A snapshot every {every:.1f} seconds{shared}"
+        + (f", {interval(len(symbols), a.rate, a.every):.2f} once the {future} price stream is connected" if live else "")
+        + ". Open the page once, it updates in place. Ctrl-C stops.\n")
     opened, printed, brake, done_at, streaming, stream_err, n_done, by_index = False, 0.0, 1.0, None, None, None, 0, False
     pending: list = []
     next_at = quiet_from = peers_at = time.monotonic()
-    try:
-        with ThreadPoolExecutor(MAX_FLIGHT) as outer, ThreadPoolExecutor(MAX_FLIGHT * (len(symbols) + 1)) as inner:
-            while True:
-                now = datetime.now(NY)
-                if (now.hour, now.minute) >= (hh, mm):
-                    print(f"{a.until} New York reached: stopping.")
-                    break
-                # a new request goes out on schedule without waiting for the previous answer, but only once the run is
-                # set up and while the token is far from its renewal; otherwise one at a time
-                ready = all("basis" in st for st in states())
-                room = len(pending) < (MAX_FLIGHT if ready and token_fresh(client) else 1)
-                if room and time.monotonic() >= next_at:
-                    pending.append(outer.submit(grab, client, runs, future, now, snap.OUT, inner, live, ctl))
-                    next_at = max(next_at + every, time.monotonic())   # late once does not mean a burst afterwards
-                pause = max(0.0, min(next_at - time.monotonic(), 0.25))
-                if pending:   # until the next request is due; with no room left, until an answer arrives
-                    done = wait(pending, timeout=pause if room else 0.25, return_when=FIRST_COMPLETED)[0]
-                else:
-                    done = set()
-                    time.sleep(pause)
-                results = []
-                for job in done:
-                    pending.remove(job)
+    with ThreadPoolExecutor(MAX_FLIGHT) as outer, ThreadPoolExecutor(MAX_FLIGHT * (len(symbols) + 1)) as inner:
+        while not halt.is_set():
+            now = datetime.now(NY)
+            if (now.hour, now.minute) >= (hh, mm):
+                say(f"{a.until} New York reached: stopping.")
+                break
+            # a new request goes out on schedule without waiting for the previous answer, but only once the run is
+            # set up and while the token is far from its renewal; otherwise one at a time (and, with ES and NQ in one
+            # process, one run at a time: solo())
+            ready, fresh = all("basis" in st for st in states()), token_fresh(client)
+            room = len(pending) < (MAX_FLIGHT if ready and fresh else 1)
+            if room and time.monotonic() >= next_at:
+                args = (grab, client, runs, future, now, snap.OUT, inner, live, ctl)
+                pending.append(outer.submit(*args) if fresh else outer.submit(solo, *args))
+                next_at = max(next_at + every, time.monotonic())   # late once does not mean a burst afterwards
+            pause = max(0.0, min(next_at - time.monotonic(), 0.25))
+            if pending:   # until the next request is due; with no room left, until an answer arrives
+                done = wait(pending, timeout=pause if room else 0.25, return_when=FIRST_COMPLETED)[0]
+            else:
+                done = set()
+                time.sleep(pause)
+            results = []
+            for job in done:
+                pending.remove(job)
+                try:
+                    results.append(job.result())
+                except Exception as exc:
+                    say(f"{now:%H:%M:%S}  failed: {repr(exc)[:200]}")
+            for r in sorted(results, key=lambda r: r["now"]):
+                errors, lines = r["errors"], []
+                if done_at is not None and r["now"] <= done_at:   # an older answer that arrived after a newer one
+                    continue
+                done_at = r["now"]
+                p = live.get() if live else None
+                px = (p, datetime.now(NY)) if p is not None else r["px"]
+                imp = implied_price(runs, r["chains"])
+                if px is None and not r["asked"] and imp:      # between two price checks: index price + basis
+                    px = (round(imp[0], 2), r["now"])
+                elif (px is not None and imp and ctl["index"] and cash_open(r["now"])
+                      and r["now"].time() >= OPEN_SETTLE):   # a real price: renew the basis
+                    st = runs[imp[1]][1]
+                    basis = round(px[0] - r["chains"][imp[1]][1], 2)
+                    if not renew_basis(st, basis, jump):
+                        ctl["index"] = False   # the index price in the chain does not follow the market: do not rely on it
+                        say(f"{r['now']:%H:%M:%S}  the basis read {basis - st['basis']:+.2f} points away from its usual value "
+                            f"{MAX_OUTLIERS} times in a row, so the index price in the chain is not live: asking for the "
+                            f"{future} price at every snapshot from now on")
+                    st["note"] = (f"middle of the last {len(st['basis_seen'])} checks, one every {BASIS_EVERY:.0f} seconds; "
+                                  f"between checks {future} is the index plus this basis")
+                for sym, chain in r["chains"].items():
+                    ses, state = runs[sym]
+                    ses.every_s = every
                     try:
-                        results.append(job.result())
+                        at = chain_spot(sym, imp, bool(ctl["index"] and cash_open(r["now"])), chain)
+                        lines.append(line(cycle(client, ses, sym, r["now"], state, snap.OUT, chain, px, r["fetch_s"], at)))
                     except Exception as exc:
-                        print(f"{now:%H:%M:%S}  failed: {repr(exc)[:200]}", flush=True)
-                for r in sorted(results, key=lambda r: r["now"]):
-                    errors, lines = r["errors"], []
-                    if done_at is not None and r["now"] <= done_at:   # an older answer that arrived after a newer one
-                        continue
-                    done_at = r["now"]
-                    p = live.get() if live else None
-                    px = (p, datetime.now(NY)) if p is not None else r["px"]
-                    imp = implied_price(runs, r["chains"])
-                    if px is None and not r["asked"] and imp:      # between two price checks: index price + basis
-                        px = (round(imp[0], 2), r["now"])
-                    elif (px is not None and imp and ctl["index"] and cash_open(r["now"])
-                          and r["now"].time() >= OPEN_SETTLE):   # a real price: renew the basis
-                        st = runs[imp[1]][1]
-                        basis = round(px[0] - r["chains"][imp[1]][1], 2)
-                        if not renew_basis(st, basis, jump):
-                            ctl["index"] = False   # the index price in the chain does not follow the market: do not rely on it
-                            print(f"{r['now']:%H:%M:%S}  the basis read {basis - st['basis']:+.2f} points away from its usual value "
-                                  f"{MAX_OUTLIERS} times in a row, so the index price in the chain is not live: asking for the "
-                                  f"{future} price at every snapshot from now on", flush=True)
-                        st["note"] = (f"middle of the last {len(st['basis_seen'])} checks, one every {BASIS_EVERY:.0f} seconds; "
-                                      f"between checks {future} is the index plus this basis")
-                    for sym, chain in r["chains"].items():
-                        ses, state = runs[sym]
-                        ses.every_s = every
-                        try:
-                            at = chain_spot(sym, imp, bool(ctl["index"] and cash_open(r["now"])), chain)
-                            lines.append(line(cycle(client, ses, sym, r["now"], state, snap.OUT, chain, px, r["fetch_s"], at)))
-                        except Exception as exc:
-                            errors.append(f"{sym}: {repr(exc)[:160]}")
-                    n_done += 1 if lines else 0
-                    mono = time.monotonic()
-                    if lines and (a.verbose or mono - printed >= PRINT_EVERY):
-                        print("\n".join(lines) + f"   answer {r['fetch_s']:.2f}s, {n_done} snapshots", flush=True)
-                        printed = mono
-                    for e in errors:
-                        print(f"{r['now']:%H:%M:%S}  failed: {e}", flush=True)
-                    if any("429" in e for e in errors):   # too many requests: slow down by half and pause
-                        brake = min(brake * 1.5, 20.0)
-                        print(f"{r['now']:%H:%M:%S}  Schwab answered 429 (too many requests): slowing down to one snapshot "
-                              f"every {pace(brake, bool(p)):.1f} seconds", flush=True)
-                        next_at = time.monotonic() + 10
-                        quiet_from = time.monotonic()
-                    if a.open and not opened and lines:
-                        webbrowser.open(page.as_uri())
-                        opened = True
-                on = bool(live and live.get() is not None)
-                if live is not None and (on != streaming or (not on and live.error != stream_err)):
-                    stream_err = live.error
-                    print(f"{datetime.now(NY):%H:%M:%S}  {future} price: " + stream_status(on, live), flush=True)
-                    streaming = on
-                if from_index() != by_index and not on:
-                    by_index = from_index()
-                    print(f"{datetime.now(NY):%H:%M:%S}  {future} price: " + (f"from the live index price in the chain, checked against {future} every {BASIS_EVERY:.0f} seconds"
-                                                                             if by_index else "one request per snapshot"), flush=True)
-                if ease(brake, time.monotonic() - quiet_from) < brake:   # no 429 for a while: take one step back
-                    brake, quiet_from = ease(brake, time.monotonic() - quiet_from), time.monotonic()
-                    print(f"{datetime.now(NY):%H:%M:%S}  no 429 for {RECOVER_S:.0f} seconds: back to one snapshot every "
-                          f"{pace(brake, on):.1f} seconds", flush=True)
-                if time.monotonic() - peers_at >= PEERS_EVERY:   # another map started or stopped: share the limit anew
-                    peers_at, going = time.monotonic(), futures_going(mine.parent, mine)
-                    n = max(1, len(going))
-                    if n != ctl["peers"]:
-                        ctl["peers"] = n
-                        write_frames(page.parent, future, symbols, going)
-                        print(f"{datetime.now(NY):%H:%M:%S}  {n} map run{'s' if n > 1 else ''} going: one snapshot every "
-                              f"{pace(brake, on):.1f} seconds", flush=True)
-                every = pace(brake, on)
+                        errors.append(f"{sym}: {repr(exc)[:160]}")
+                n_done += 1 if lines else 0
+                mono = time.monotonic()
+                if lines and (a.verbose or mono - printed >= PRINT_EVERY):
+                    print("\n".join(lines) + f"   answer {r['fetch_s']:.2f}s, {n_done} snapshots", flush=True)
+                    printed = mono
+                for e in errors:
+                    say(f"{r['now']:%H:%M:%S}  failed: {e}")
+                if any("429" in e for e in errors):   # too many requests: slow down by half and pause
+                    brake = min(brake * 1.5, 20.0)
+                    say(f"{r['now']:%H:%M:%S}  Schwab answered 429 (too many requests): slowing down to one snapshot "
+                        f"every {pace(brake, bool(p)):.1f} seconds")
+                    next_at = time.monotonic() + 10
+                    quiet_from = time.monotonic()
+                if open_page is not None and not opened and lines:
+                    webbrowser.open(open_page.as_uri())
+                    opened = True
+            on = bool(live and live.get() is not None)
+            if live is not None and (on != streaming or (not on and live.error != stream_err)):
+                stream_err = live.error
+                say(f"{datetime.now(NY):%H:%M:%S}  {future} price: " + stream_status(on, live))
+                streaming = on
+            if from_index() != by_index and not on:
+                by_index = from_index()
+                say(f"{datetime.now(NY):%H:%M:%S}  {future} price: " + (f"from the live index price in the chain, checked against {future} every {BASIS_EVERY:.0f} seconds"
+                                                                         if by_index else "one request per snapshot"))
+            if ease(brake, time.monotonic() - quiet_from) < brake:   # no 429 for a while: take one step back
+                brake, quiet_from = ease(brake, time.monotonic() - quiet_from), time.monotonic()
+                say(f"{datetime.now(NY):%H:%M:%S}  no 429 for {RECOVER_S:.0f} seconds: back to one snapshot every "
+                    f"{pace(brake, on):.1f} seconds")
+            if time.monotonic() - peers_at >= PEERS_EVERY:   # another map started or stopped: share the limit anew
+                peers_at, going = time.monotonic(), futures_going(mine.parent, mine)
+                n = max(1, len(going))
+                if n != ctl["peers"]:
+                    ctl["peers"] = n
+                    write_frames(page.parent, future, symbols, going)
+                    say(f"{datetime.now(NY):%H:%M:%S}  {n} map run{'s' if n > 1 else ''} going: one snapshot every "
+                        f"{pace(brake, on):.1f} seconds")
+            every = pace(brake, on)
+
+
+def claim(futures: list[str]) -> list[Path]:
+    """Note this process in live/.run_<future>.pid for each future, or stop when another process maps one of them."""
+    files = [pid_file(f) for f in futures]
+    for f, mine in zip(futures, files):
+        other = mine.read_text().strip() if mine.exists() else ""
+        if other.isdigit() and int(other) != os.getpid() and pid_alive(int(other)):
+            sys.exit(f"a {f} map is already running (process {other}): stop it first")
+    for mine in files:
+        mine.parent.mkdir(parents=True, exist_ok=True)
+        mine.write_text(str(os.getpid()))
+    return files
+
+
+def main() -> None:
+    snap.load_env()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--underlying", type=str.upper, choices=sorted(UNDERLYINGS) + ["BOTH"],
+                    help="ES (default): /ES from the SPX chain; NQ: /NQ from the NDX chain; BOTH: ES and NQ in this one "
+                         "process, shown together on live_map.html")
+    ap.add_argument("--symbols", nargs="+", choices=sorted(SOURCES),
+                    help="chains to map, shown left to right, all on one future (default: --underlying's index)")
+    ap.add_argument("--rate", type=float, default=DEFAULT_RATE, help=f"requests a minute to spend (at most {REQUEST_LIMIT})")
+    ap.add_argument("--every", type=float, default=0.0, help="seconds between snapshots; 0 (default) = as fast as --rate allows")
+    ap.add_argument("--stream", action="store_true",
+                    help="take the future's price from Schwab's quote stream instead of one request per snapshot")
+    ap.add_argument("--price-every-snapshot", action="store_true",
+                    help="ask for the future's price at every snapshot also in cash hours (default then: every 10 seconds, "
+                         "with the live index price from the chain in between)")
+    ap.add_argument("--until", default="16:15", help="New York time to stop at (HH:MM)")
+    ap.add_argument("--open", action="store_true", help="open the page in the browser after the first snapshot")
+    ap.add_argument("--verbose", action="store_true", help="print every cycle (default: a status line every 15 seconds)")
+    a = ap.parse_args()
+    for k in ("SCHWAB_API_KEY", "SCHWAB_APP_SECRET"):
+        if not os.environ.get(k):
+            sys.exit(f"{k} is not set. Add it to {ROOT / '.env'}")
+    jobs = jobs_for(a.underlying, a.symbols)
+    if a.stream and len(jobs) > 1:
+        sys.exit("--stream reads one future (Schwab may allow one stream per login): leave it out with --underlying BOTH")
+    client = make_client(os.environ["SCHWAB_API_KEY"], os.environ["SCHWAB_APP_SECRET"], os.environ["SCHWAB_TOKEN_PATH"],
+                         extra=ReadOnlyClient.MARKET_DATA)
+    files = claim([f for f, _ in jobs])
+    halt = threading.Event()
+    page = snap.OUT / "live" / setting(jobs[0][0], "frame")   # with BOTH: live_map.html, which shows ES and NQ
+    if len(jobs) > 1:
+        print(f"ES and NQ in one process: one page, {page}\n", flush=True)
+
+    def go(i: int, future: str, symbols: list[str]) -> None:
+        tag = f"[{future.strip('/')}] " if len(jobs) > 1 else ""
+        try:
+            run(a, client, future, symbols, halt, page if a.open and i == 0 else None, tag)
+        except Exception as exc:   # one future's failure must not end the other's map
+            print(f"{tag}{datetime.now(NY):%H:%M:%S}  {future} map stopped: {repr(exc)[:300]}", flush=True)
+
+    threads = [threading.Thread(target=go, args=(i, f, s), daemon=True) for i, (f, s) in enumerate(jobs)]
+    try:
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(0.5)
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
-        stop.set()
-        try:
-            if mine.read_text().strip() == str(os.getpid()):
-                mine.unlink()
-        except OSError:
-            pass
+        halt.set()
+        for t in threads:
+            t.join(5)
+        for mine in files:
+            try:
+                if mine.read_text().strip() == str(os.getpid()):
+                    mine.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

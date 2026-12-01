@@ -858,3 +858,107 @@ def test_live_basis_readings_skip_outliers_instead_of_locking():
     assert live.renew_basis(st, 30.0, 5.0) and live.renew_basis(st, 30.0, 5.0)
     assert not live.renew_basis(st, 30.0, 5.0)
     assert live.OPEN_SETTLE.hour == 9 and live.OPEN_SETTLE.minute == 35
+
+
+def _load_live(name):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / "bots/gex_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+    return live
+
+
+def test_both_underlyings_in_one_process_claims_both_futures(tmp_path, monkeypatch):
+    """--underlying BOTH: ES from SPX and NQ from NDX in one process; it notes itself for both futures (so the two
+    runs split Schwab's limit), and stops when a separate ES or NQ terminal is still going."""
+    import os
+    live = _load_live("gex_live_both")
+    assert live.jobs_for("BOTH", None) == [("/ES", ["$SPX"]), ("/NQ", ["$NDX"])]
+    assert live.jobs_for(None, None) == [("/ES", ["$SPX"])] and live.jobs_for("NQ", None) == [("/NQ", ["$NDX"])]
+    with pytest.raises(SystemExit):
+        live.jobs_for("BOTH", ["$SPX"])
+
+    monkeypatch.setattr(live.snap, "OUT", tmp_path)
+    d = tmp_path / "live"
+    files = live.claim(["/ES", "/NQ"])
+    assert [f.name for f in files] == [".run_es.pid", ".run_nq.pid"]
+    assert all(f.read_text() == str(os.getpid()) for f in files)
+    assert live.futures_going(d, files[0]) == ["/ES", "/NQ"] and live.runs_going(d, files[0]) == 2
+    live.claim(["/ES", "/NQ"])   # this process again: fine
+    (d / ".run_nq.pid").write_text(str(os.getppid()))   # another terminal maps NQ
+    with pytest.raises(SystemExit):
+        live.claim(["/ES", "/NQ"])
+
+
+def test_frame_page_toggles_between_side_by_side_and_one_map(tmp_path):
+    """The combined page has a bar: side by side, ES alone or NQ alone. A single map has no bar."""
+    from quant.live.gex_map import write_frame
+    write_frame(tmp_path / "both.html", [("/ES", "SPX"), ("/NQ", "NDX")])
+    both = (tmp_path / "both.html").read_text()
+    assert both.index('src="es_map.html"') < both.index('src="nq_map.html"')
+    for b in ('data-show="0">Side by side<', 'data-show="1">ES<', 'data-show="2">NQ<'):
+        assert b in both
+    assert "localStorage" in both and "try {" in both
+    write_frame(tmp_path / "one.html", [("/NQ", "NDX")])
+    one = (tmp_path / "one.html").read_text()
+    assert "<button" not in one and "<script" not in one and 'src="nq_map.html"' in one
+
+
+def test_one_process_runs_es_and_nq_maps_onto_one_page(tmp_path, monkeypatch):
+    """The ES and NQ loops of --underlying BOTH, each in its own thread of one process with one (fake) client: both
+    maps are written, live_map.html frames both, and the request limit is split between them."""
+    import threading
+    import time as _time
+    from types import SimpleNamespace
+    import pandas as pd
+    live = _load_live("gex_live_both_run")
+    monkeypatch.setattr(live.snap, "OUT", tmp_path)
+    today = datetime.now(NY).date()
+
+    def chain(lo, hi, step, spot):
+        rows = []
+        for k in range(lo, hi, step):
+            for side in ("CALL", "PUT"):
+                rows.append(dict(put_call=side, expiry=f"{today}", dte=0, strike=float(k), open_interest=100.0, volume=5.0,
+                                 iv=18.0, gamma_schwab=0.0, delta=0.5, bid=1.0, ask=1.1, mark=1.05, multiplier=100.0))
+        return pd.DataFrame(rows), spot
+
+    chains = {"$SPX": chain(6800, 7210, 5, 7000.0), "$NDX": chain(24500, 25510, 10, 25000.0)}
+    asked = []
+
+    def fake_fetch(client, symbol, now, state, out, pool=None):
+        asked.append(symbol)
+        state["day"] = today
+        return chains[symbol]
+
+    futs = {"/ES": 7012.0, "/NQ": 25110.0}
+    monkeypatch.setattr(live, "fetch", fake_fetch)
+    monkeypatch.setattr(live, "last_price", lambda client, future, now: (futs[future], now))
+    monkeypatch.setattr(live, "start_basis", lambda client, future, idx, now: (futs[future] - idx, "test"))
+    monkeypatch.setattr(live, "save_next_oi", lambda *a, **k: [])
+    client = SimpleNamespace(token_metadata=SimpleNamespace(token={"expires_at": _time.time() + 3600}))
+    a = SimpleNamespace(stream=False, price_every_snapshot=False, rate=110.0, every=0.2, until="23:59", verbose=False)
+    files = live.claim(["/ES", "/NQ"])
+    halt = threading.Event()
+    threads = [threading.Thread(target=live.run, args=(a, client, f, s, halt, None, f"[{f}] ")) for f, s in live.jobs_for("BOTH", None)]
+    for t in threads:
+        t.start()
+    d = tmp_path / "live"
+    deadline = _time.monotonic() + 30
+    while _time.monotonic() < deadline and not ((d / "es_map.html").exists() and (d / "nq_map.html").exists()):
+        _time.sleep(0.1)
+    halt.set()
+    for t in threads:
+        t.join(10)
+    assert not any(t.is_alive() for t in threads)
+    assert (d / "es_map.html").exists() and (d / "nq_map.html").exists()
+    page = (d / "live_map.html").read_text()
+    assert 'src="es_map.html"' in page and 'src="nq_map.html"' in page and "Side by side" in page
+    assert "$SPX" in asked and "$NDX" in asked
+    rows = pd.read_csv(tmp_path / "gex_live.csv")
+    assert set(rows.future) == {"/ES", "/NQ"}
+    es, nq = rows[rows.future == "/ES"].iloc[-1], rows[rows.future == "/NQ"].iloc[-1]
+    assert es.basis == pytest.approx(12.0) and nq.basis == pytest.approx(110.0)   # each future keeps its own basis
+    for f in files:
+        f.unlink()

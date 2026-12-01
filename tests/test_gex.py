@@ -962,3 +962,12 @@ def test_one_process_runs_es_and_nq_maps_onto_one_page(tmp_path, monkeypatch):
     assert es.basis == pytest.approx(12.0) and nq.basis == pytest.approx(110.0)   # each future keeps its own basis
     for f in files:
         f.unlink()
+
+
+def test_ndx_volume_zero_before_the_open_is_explained():
+    """2026-12-01 08:29 New York: the NQ map read volume 0 while ES read 150k. NDX options trade 09:30-16:15 only;
+    SPX's 0DTE series trades overnight. The tile says why instead of a bare 0."""
+    from quant.live.gex_map import vol_note
+    pre, cash = datetime(2026, 12, 1, 8, 29, tzinfo=NY), datetime(2026, 12, 1, 9, 30, tzinfo=NY)
+    assert "09:30" in vol_note("NDX", pre, 0) and "QQQ" in vol_note("QQQ", pre, 0)
+    assert vol_note("SPX", pre, 0) is None and vol_note("NDX", pre, 12) is None and vol_note("NDX", cash, 0) is None

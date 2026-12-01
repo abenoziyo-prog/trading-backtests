@@ -28,11 +28,13 @@ class ReadOnlyClient:
     ALLOWED = frozenset({"get_user_preferences", "token_metadata", "token_age"})
     PRICE_HISTORY = frozenset({"get_price_history_every_minute"})  # extra market-data call for the archiver
     OPTION_CHAIN = frozenset({"get_option_chain"})  # extra market-data call for the GEX snapshot (bots/gex_snapshot.py)
-    MARKET_DATA = PRICE_HISTORY | OPTION_CHAIN  # the only extras a caller can ask for: quotes and history, never trading
+    QUOTES = frozenset({"get_quotes"})  # extra market-data call for bots/chain_probe.py (quotes of named symbols)
+    MARKET_DATA = PRICE_HISTORY | OPTION_CHAIN  # the extras the bots ask for: quotes and history, never trading
+    PROBE = MARKET_DATA | QUOTES                # bots/chain_probe.py only
 
     def __init__(self, client, extra: frozenset = frozenset()):
         object.__setattr__(self, "_c", client)
-        object.__setattr__(self, "_allowed", ReadOnlyClient.ALLOWED | (extra & ReadOnlyClient.MARKET_DATA))
+        object.__setattr__(self, "_allowed", ReadOnlyClient.ALLOWED | (extra & ReadOnlyClient.PROBE))
 
     def __getattr__(self, name):
         if name not in object.__getattribute__(self, "_allowed"):

@@ -962,3 +962,49 @@ def test_one_process_runs_es_and_nq_maps_onto_one_page(tmp_path, monkeypatch):
     assert es.basis == pytest.approx(12.0) and nq.basis == pytest.approx(110.0)   # each future keeps its own basis
     for f in files:
         f.unlink()
+
+
+def test_ndx_volume_zero_before_the_open_is_explained():
+    """2026-12-01 08:29 New York: the NQ map read volume 0 while ES read 150k. NDX options trade 09:30-16:15 only;
+    SPX's 0DTE series trades overnight. The tile says why instead of a bare 0."""
+    from quant.live.gex_map import vol_note
+    pre, cash = datetime(2026, 12, 1, 8, 29, tzinfo=NY), datetime(2026, 12, 1, 9, 30, tzinfo=NY)
+    assert "09:30" in vol_note("NDX", pre, 0) and "QQQ" in vol_note("QQQ", pre, 0)
+    assert vol_note("SPX", pre, 0) is None and vol_note("NDX", pre, 12) is None and vol_note("NDX", cash, 0) is None
+
+
+def test_chain_probe_reports_roots_and_volume_before_our_filter():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("chain_probe", Path(__file__).resolve().parents[1] / "bots/chain_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    o = lambda sym, v, st: dict(symbol=sym, totalVolume=v, openInterest=10, bid=1.0, ask=1.2, last=1.1, settlementType=st,  # noqa: E731
+                                tradeTimeInLong=1764595740000 if v else 0, quoteTimeInLong=1764595740000,
+                                expirationDate="2026-12-01", daysToExpiration=0, strikePrice=25000.0, volatility=20.0)
+    chain = {"status": "SUCCESS", "underlyingPrice": 25000.0,
+             "callExpDateMap": {"2026-12-01:0": {"25000.0": [o("NDXP  261201C25000000", 7, "P"), o("NDX   261201C25000000", 0, "A")]}},
+             "putExpDateMap": {}}
+    out = probe.report(chain, "$NDX")
+    assert "root NDXP  settlement P: 1 contracts, volume 7" in out and "root NDX   settlement A" in out
+    assert "after our filter (AM-settled removed) and field mapping: 1 contracts, volume 7" in out
+
+
+def test_probe_client_may_ask_for_quotes_but_never_orders():
+    from quant.live.schwab_feed import ReadOnlyClient
+
+    class Raw:
+        def get_quotes(self, s):
+            return "q"
+
+        def place_order(self, *a):
+            return "order"
+
+        def get_option_chain(self, *a):
+            return "c"
+
+    probe, bots = ReadOnlyClient(Raw(), ReadOnlyClient.PROBE), ReadOnlyClient(Raw(), ReadOnlyClient.MARKET_DATA)
+    assert probe.get_quotes(["$NDX"]) == "q" and probe.get_option_chain() == "c"
+    for c, name in ((probe, "place_order"), (bots, "get_quotes"), (bots, "place_order")):
+        with pytest.raises(PermissionError):
+            getattr(c, name)

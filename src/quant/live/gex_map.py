@@ -98,6 +98,7 @@ class Session:
                  putWall=_f(z.get("put_wall")), cwSize=z.get("call_wall_size"), pwSize=z.get("put_wall_size"), net=_f(z.get("net_gex"), 0), regime=z.get("regime"),
                  callOi=int(z.get("call_oi") or 0), putOi=int(z.get("put_oi") or 0),
                  callVol=int(table.call_volume.sum()), putVol=int(table.put_volume.sum()),
+                 volNote=vol_note(self.index, now, int(table.call_volume.sum() + table.put_volume.sum())),
                  topCall=z.get("top_call_oi") or "", topPut=z.get("top_put_oi") or "",
                  cg=_f(table.call_gex.sum() / 1e6, 1), pg=_f(table.put_gex.sum() / 1e6, 1), vex=_f(table.vanna.sum() / 1e6),
                  chx=_f(table.charm.sum() / 1e6), fetchS=_f(fetch_s, 1), every=_f(self.every_s, 1),
@@ -168,6 +169,18 @@ def write(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _put(path.with_name(data_name(path.name)), "__gex(" + _blob(data) + ");")
     _put(path, render(data, path.name))
+
+
+NO_OVERNIGHT = ("NDX", "QQQ")   # option classes with no session before 09:30 New York (NDX and NDXP: 09:30-16:15,
+                                # Nasdaq / ISE product specifications); SPX's SPXW series also trades overnight on Cboe
+
+
+def vol_note(index: str, now: datetime, volume: int) -> str | None:
+    """Why the volume tile reads 0: before 09:30 New York, NDX (or QQQ) options have no session, unlike SPX's 0DTE
+    series, which trade in Cboe's overnight hours. None when the volume is not 0 or the 0 has no such reason."""
+    if volume or str(index).upper() not in NO_OVERNIGHT or (now.hour, now.minute) >= (9, 30):
+        return None
+    return f"{index.upper()} options trade from 09:30 New York only (no overnight session, unlike SPX): 0 until the open"
 
 
 def page_name(future: str, index: str = "") -> str:

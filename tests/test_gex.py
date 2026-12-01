@@ -988,3 +988,23 @@ def test_chain_probe_reports_roots_and_volume_before_our_filter():
     out = probe.report(chain, "$NDX")
     assert "root NDXP  settlement P: 1 contracts, volume 7" in out and "root NDX   settlement A" in out
     assert "after our filter (AM-settled removed) and field mapping: 1 contracts, volume 7" in out
+
+
+def test_probe_client_may_ask_for_quotes_but_never_orders():
+    from quant.live.schwab_feed import ReadOnlyClient
+
+    class Raw:
+        def get_quotes(self, s):
+            return "q"
+
+        def place_order(self, *a):
+            return "order"
+
+        def get_option_chain(self, *a):
+            return "c"
+
+    probe, bots = ReadOnlyClient(Raw(), ReadOnlyClient.PROBE), ReadOnlyClient(Raw(), ReadOnlyClient.MARKET_DATA)
+    assert probe.get_quotes(["$NDX"]) == "q" and probe.get_option_chain() == "c"
+    for c, name in ((probe, "place_order"), (bots, "get_quotes"), (bots, "place_order")):
+        with pytest.raises(PermissionError):
+            getattr(c, name)

@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from quant.live.greek_matrix import LOOKBACK_MIN, combos, gamma_vanna
+
 TEMPLATE = Path(__file__).with_name("gex_map_template.html")
 HALF_WIDTH = 0.0265  # share of the index price each side of it shown on the strike ladders (200 points on SPX)
 MAX_ROWS = 90        # strikes on a ladder: the nearest ones with open interest or volume when the window holds more
@@ -45,8 +47,12 @@ def _f(x, nd=2):
 
 
 class Session:
-    def __init__(self, future: str = "/ES", every_s: float = 60, index: str = "SPX"):
-        self.future, self.every_s, self.index = future, every_s, index
+    def __init__(self, future: str = "/ES", every_s: float = 60, index: str = "SPX", lookback_min: float = LOOKBACK_MIN):
+        self.future, self.every_s, self.index, self.lookback_min = future, every_s, index, float(lookback_min)
+        # series for the gamma x vanna grid (greek_matrix): the future's price at every snapshot, and at every greeks
+        # fetch the ATM implied vol per expiry and the net gamma, vanna and charm of all expiries ($)
+        self.px_ser: list[tuple[datetime, float]] = []
+        self.term_ser: list[dict] = []
         self.snaps: list[dict] = []   # the first snapshot, then the last KEEP_S seconds: dict(t, z, vol, fut, basis, ratio)
         self.n = 0                    # snapshots taken in this run
         self.hist: list[dict] = []    # one point per snapshot for the level history
@@ -67,12 +73,46 @@ class Session:
         exps = [dict(e=str(e)[:10], dte=int(r.dte), oi=int(r.oi), iv=_f(r.atm_iv), **{v: _f(r[c] / 1e6) for c, v in TERM_GREEKS.items()})
                 for e, r in ex.iterrows()]
         tm = {v: _f(tot[c] / 1e6) for c, v in TERM_GREEKS.items()}
+        self.term_ser.append(dict(t=now, gex=float(tot["gex"]), vanna=float(tot["vanna"]), charm=float(tot["charm"]),
+                                  iv={str(e)[:10]: float(r.atm_iv) for e, r in ex.iterrows() if pd.notna(r.atm_iv)},
+                                  dte={str(e)[:10]: int(r.dte) for e, r in ex.iterrows()}))
+        self.term_ser = self._trim(self.term_ser, now)
         self.term_hist.append(dict(t=now.strftime("%H:%M:%S"), **tm))
         step = -(-len(self.term_hist) // HIST)
         self.term = dict(asof=now.isoformat(timespec="seconds"), clock=now.strftime("%H:%M:%S"), spot=_f(spot), days=days,
                          every=_f(every_s, 0), contracts=tot["contracts"], expiries=tot["expiries"], last=exps[-1]["e"] if exps else None,
                          tot=tm, check=g["check"], R=rows, X=exps, H=self.term_hist[::-1][::step][::-1])
         return self.term
+
+    def _trim(self, ser: list, now: datetime) -> list:
+        """Keep the points of the last lookback window plus a margin (the grid only looks that far back)."""
+        keep = (self.lookback_min + 10) * 60
+        return [p for p in ser if (now - (p["t"] if isinstance(p, dict) else p[0])).total_seconds() <= keep]
+
+    def matrix(self, now: datetime, flip: float | None, spot: float, today_gamma: float = 0.0, today_vanna: float = 0.0,
+               today_charm: float = 0.0) -> dict:
+        """The gamma x vanna grid and the other greek combinations (greek_matrix), from the latest all-expiries greeks
+        and the price and ATM implied vol over the lookback window. The implied vol is the ATM vol of the nearest expiry
+        at least one day out (today's is dominated by the hours left). Before the first all-expiries fetch (or with that
+        fetch off) the grid is still drawn, from today's expiry (`today_*`, $), with the price direction only."""
+        today = dict(gamma=today_gamma, vanna=today_vanna)
+        if not self.term_ser:
+            gv = gamma_vanna(today_gamma, today_vanna, self.px_ser, [], None, now, self.lookback_min)
+            gv["combos"] = combos(today_gamma, today_vanna, today_charm, spot, flip, None, None, now)
+            gv.update(fetched=None, source="today", today=today)
+            return gv
+        last = self.term_ser[-1]
+        ref = next((e for e in sorted(last["iv"]) if last["dte"].get(e, 0) >= 1), None) or next(iter(sorted(last["iv"])), None)
+        ivs = [(p["t"], p["iv"][ref]) for p in self.term_ser if ref in p["iv"]]
+        gv = gamma_vanna(last["gex"], last["vanna"], self.px_ser, ivs, ref, now, self.lookback_min,
+                         gammas=[(p["t"], p["gex"]) for p in self.term_ser], vannas=[(p["t"], p["vanna"]) for p in self.term_ser])
+        trend = None
+        if gv.get("iv") and gv["iv"]["minutes"] >= 1:
+            trend = gv["iv"]["chg"] / gv["iv"]["minutes"] * 60
+        today = next((last["iv"][e] for e in sorted(last["iv"]) if last["dte"].get(e) == 0), None)
+        gv["combos"] = combos(last["gex"], last["vanna"], last["charm"], spot, flip, today, trend, now)
+        gv.update(fetched=last["t"].strftime("%H:%M:%S"), source="all", today=today)
+        return gv
 
     def _back(self, minutes: float) -> dict | None:
         """The snapshot closest to `minutes` before the latest one (None when the run is younger than that)."""
@@ -89,6 +129,7 @@ class Session:
         cur = dict(t=now, z=z, vol=vol, fut=fut_last, basis=basis, ratio=ratio)
         self.snaps = self.snaps[:1] + [s for s in self.snaps[1:] if (now - s["t"]).total_seconds() <= KEEP_S] + [cur]
         self.n += 1
+        self.px_ser = self._trim(self.px_ser + [(now, float(fut_last))], now)
         self.hist.append(dict(t=now.strftime("%H:%M:%S"), fut=_f(fut_last), net=_f((z.get("net_gex") or 0) / 1e9, 3),
                               flip=_f(_lvl(cur, "gamma_flip")), cw=_f(_lvl(cur, "call_wall")), pw=_f(_lvl(cur, "put_wall"))))
         first, prev, five = self.snaps[0], (self.snaps[-2] if len(self.snaps) > 1 else None), self._back(5)
@@ -134,7 +175,9 @@ class Session:
                  prevClock=prev["t"].strftime("%H:%M:%S") if prev else None)
         m["prev"] = {k: self.last_m.get(k) for k in DELTA_KEYS} if self.last_m else None
         self.last_m = m
-        return dict(M=m, R=rows, movers=movers, H=hist, notes=self.notes(win), T=self.term)
+        return dict(M=m, R=rows, movers=movers, H=hist, notes=self.notes(win), T=self.term,
+                    GV=self.matrix(now, z.get("gamma_flip"), spot, float(z.get("net_gex") or 0.0),
+                                   float(table.vanna.sum()), float(table.charm.sum())))
 
     def notes(self, win: str) -> list[str]:
         """Plain sentences on what moved: against five minutes ago when the run is that old, and against the start."""

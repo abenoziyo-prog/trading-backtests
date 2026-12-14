@@ -65,6 +65,23 @@ h2.sec{font-family:var(--display);font-size:18px;font-weight:600;margin:8px 0 -8
 .dl{font-style:normal;font-size:max(.72em,11px);font-weight:500;font-family:var(--body);white-space:nowrap;color:var(--muted)}
 .dl.up{color:var(--up)}.dl.dn{color:var(--dn)}
 .tag{font-size:11px;border:1px solid var(--grid);border-radius:4px;padding:0 5px;margin-left:6px;color:var(--fg2);white-space:nowrap}
+.gvg{display:grid;grid-template-columns:auto 1fr 1fr;gap:8px;margin:6px 6px 4px}
+.gvg .ch{font-weight:600;text-align:center;font-size:13px;color:var(--fg);align-self:end}
+.gvg .rh{font-weight:600;font-size:13px;text-align:right;align-self:center;color:var(--fg);line-height:1.25}
+.gc{position:relative;background:var(--mid);border-radius:8px;padding:10px 12px;border:2px solid transparent;min-width:0}
+.gc.agree{background:color-mix(in srgb,var(--pos) 14%,var(--surface))}
+.gc .fl{display:grid;grid-template-columns:auto 1fr;gap:0 10px;font-size:12.5px;color:var(--fg2)}
+.gc .fl b{font-weight:600}.gc .fl b.BUY{color:var(--pos)}.gc .fl b.SELL{color:var(--neg)}
+.gc h3{font-family:var(--display);font-size:14.5px;font-weight:600;margin:8px 0 2px;padding-top:6px;border-top:1px solid var(--grid)}
+.gc p{margin:0;font-size:12px;color:var(--fg2)}
+.gc.now{border-color:var(--fg)}.gc.now.weak{border-style:dashed}
+.gc .now-tag{position:absolute;top:-9px;right:10px;background:var(--fg);color:var(--bg);font-size:10.5px;font-weight:600;letter-spacing:.06em;padding:1px 7px;border-radius:999px}
+.gvr{margin:8px 6px 4px;font-size:13.5px;color:var(--fg);max-width:75ch}
+.gvn{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin:8px 6px 4px}
+.combo{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:12px}
+.combo .card b.v{display:block;font-family:var(--display);font-size:19px;font-weight:600;margin:2px 6px 0;font-variant-numeric:tabular-nums}
+.combo .card small{display:block;margin:0 6px 6px;color:var(--muted);font-size:12px}
+@media (max-width:560px){.gvg{grid-template-columns:1fr 1fr}.gvg .rh,.gvg .corner{grid-column:1/-1;text-align:left}}
 </style></head><body style="margin:0">
 <div class="wrap">
  <header>
@@ -74,6 +91,9 @@ h2.sec{font-family:var(--display);font-size:18px;font-weight:600;margin:8px 0 -8
  </header>
  <div class="regime"><span class="pill" id="pill"><i></i><span id="reg"></span></span><span class="big" id="net"></span><span class="sub" id="regtxt"></span></div>
  <div class="levels" id="levels"></div>
+
+ <h2 class="sec">Dealer flows: gamma &times; vanna</h2>
+ <div id="gv"><p class="sub">Waiting for the first fetch of every expiry: the grid needs its net gamma, net vanna and ATM implied vol.</p></div>
 
  <h2 class="sec">What changed</h2>
  <div class="card">
@@ -225,6 +245,27 @@ function draw(){
  ladder({el:'chart',kind:'gex',main:true,aria:'Gamma exposure by level'});ladder({el:'vol',kind:'vol',main:true,aria:'New volume by level'});
  ladder({el:'vchart',kind:'vx',aria:'Vanna exposure by level'});ladder({el:'cchart',kind:'ch',aria:'Charm exposure by level'});
  ladder({el:'gchart',kind:'vg',aria:'Vega exposure by level'});ladder({el:'dchart',kind:'dx',aria:'Delta exposure by level'});ladder({el:'tchart',kind:'th',aria:'Theta exposure by level'});history();term()}
+// the gamma x vanna grid and the other greek combinations (D.GV, null until the first all-expiries fetch)
+function gv(){const G=D.GV, box=$('gv');if(!G)return;
+ const m=v=>v==null?'n/a':(v<0?'\u2212':'')+(Math.abs(v)>=1e9?'$'+(Math.abs(v)/1e9).toFixed(2)+'bn':'$'+Math.round(Math.abs(v)/1e6)+'M');
+ const arrow=w=>w==='BUY'?'\u2191':w==='SELL'?'\u2193':'\u00b7';
+ const cur=G.cur, cellHtml=c=>{const col=cur&&cur.vol==null&&c.price===cur.price, now=cur&&c.price===cur.price&&(c.vol===cur.vol||col);
+  return `<div class="gc${c.agree?' agree':''}${now?' now':''}${now&&cur.weak?' weak':''}">${now?`<span class="now-tag">${col?'PRICE '+(cur.price>0?'RISING':'FALLING'):cur.weak?'LEANING':'NOW'}</span>`:''}<div class="fl"><span>Gamma</span><b class="${c.g}">${arrow(c.g)} ${c.g}</b><span>Vanna</span><b class="${c.v}">${arrow(c.v)} ${c.v}</b></div><h3>${c.label}</h3><p>${c.impact}</p></div>`};
+ const C=G.cells, px=G.px, iv=G.iv, fl=G.flows;
+ const ivTile=iv?['ATM IV change',(iv.chg>=0?'+':'\u2212')+Math.abs(iv.chg).toFixed(2)+' pts',`${G.ivExpiry}: ${iv.then.toFixed(2)}% \u2192 ${iv.now.toFixed(2)}%${iv.flat?', flat':''}`]:['ATM IV change','n/a',G.source==='all'?'needs a second greeks fetch':'waiting for the all-expiries greeks fetch'];
+ const nums=px?[[F+' change',(px.chg>=0?'+':'\u2212')+f(Math.abs(px.chg))+' pts',`${f(px.then)} \u2192 ${f(px.now)} (${px.pct>=0?'+':''}${px.pct.toFixed(2)}%)${px.flat?', flat':''}`],
+  ivTile,['Gamma hedge',m(fl.gamma),'dealers '+(fl.gamma>=0?'buy':'sell')+' over the window'],['Vanna hedge',m(fl.vanna),fl.vanna==null?'needs the IV change':'dealers '+(fl.vanna>=0?'buy':'sell')+' over the window'],
+  ['Net gamma',m(G.gamma),'per 1% move'+(G.gammaChg==null?'':', '+(G.gammaChg>=0?'+':'\u2212')+m(Math.abs(G.gammaChg))+' in window')],
+  ['Net vanna',m(G.vanna),'per vol point'+(G.vannaChg==null?'':', '+(G.vannaChg>=0?'+':'\u2212')+m(Math.abs(G.vannaChg))+' in window')]]:[];
+ box.innerHTML=`<div class="card"><h2>Who wins when price and implied vol move: dealers ${G.gammaSide} gamma, ${G.vannaSide} vanna</h2>
+ <p>${G.regime.replace('all expiries in the fetch',G.source==='all'?'all expiries in the fetch':'today\u2019s expiry only, until the first all-expiries greeks fetch')}${G.source==='all'&&G.today&&((G.today.gamma>=0)!==(G.gamma>=0)||(G.today.vanna>=0)!==(G.vanna>=0))?` <b>Today\u2019s expiry alone is ${G.today.gamma>=0?'long':'short'} gamma (${m(G.today.gamma)}) and ${G.today.vanna>=0?'long':'short'} vanna (${m(G.today.vanna)}),</b> so intraday flows from 0DTE lean the other way in at least one row or column.`:''} Each cell shows which way the dealers\u2019 gamma hedge and vanna hedge trade; blue cells: both push the same way. The cell outlined is where the market is now: ${F} price and the ATM implied vol of the ${G.ivExpiry||'next-day'} expiry over the last ${f(G.window)} minutes (flat below ${G.pxFlat}% or ${G.ivFlat} vol points, then outlined dashed as a lean). ${G.fetched?'Greeks fetched '+G.fetched+' New York.':''}</p>
+ <div class="gvg"><span class="corner"></span><span class="ch">Price falling</span><span class="ch">Price rising</span>
+  <span class="rh">Implied vol<br>rising</span>${cellHtml(C[0])}${cellHtml(C[1])}
+  <span class="rh">Implied vol<br>falling</span>${cellHtml(C[2])}${cellHtml(C[3])}</div>
+ <p class="gvr"><b>Now:</b> ${G.read}</p>
+ ${nums.length?`<div class="levels gvn">${nums.map(l=>`<div class="lv"><span>${l[0]}</span><b>${l[1]}</b><small>${l[2]}</small></div>`).join('')}</div>`:''}
+ <p style="margin-top:8px">Gamma hedge = \u2212net gamma \u00d7 price change in %; vanna hedge = \u2212net vanna \u00d7 IV change in points (assumes every expiry\u2019s vol moved like this one). Under the map\u2019s convention (dealers long calls, short puts) net vanna is usually positive: vol up makes dealers sell, vol down makes them buy.</p></div>
+ ${G.combos&&G.combos.length?`<div class="combo">${G.combos.map(c=>`<div class="card"><h2>${c.name}</h2><b class="v">${c.value}</b><small>${c.small}</small><p>${c.impact}</p></div>`).join('')}</div>`:''}`}
 // the slower fetch of every expiry a few weeks ahead (D.T, null until its first answer)
 function term(){if(!T)return;const k=S.tg, g=GK[k], TR=[...T.R].sort((a,b)=>b.k-a.k), age=Math.round((Date.now()-new Date(T.asof).getTime())/1000), c=T.check||{};
  $('termh').textContent=`All expiries to ${T.last||'n/a'} (${T.expiries} expiries, ${f0(T.contracts)} contracts)`;
@@ -254,7 +295,7 @@ function term(){if(!T)return;const k=S.tg, g=GK[k], TR=[...T.R].sort((a,b)=>b.k-
  sv+=`<text x="${ml}" y="${Ht-6}">${H1[0].t}</text><text x="${W-mr}" y="${Ht-6}" text-anchor="end">${H1[n-1].t}</text>`;
  sv+=`<path d="${H1.map((h,i)=>(i?'L':'M')+x(i)+','+y(h[k])).join('')}" fill="none" stroke="var(--flip)" stroke-width="2"/></svg>`;box.innerHTML=sv}
 document.querySelectorAll('.seg button:not([data-g="tg"])').forEach(b=>b.onclick=()=>{S[b.dataset.g]=b.dataset.v;store.set(b.dataset.g,b.dataset.v);draw()});
-draw();onresize=()=>{clearTimeout(rt);rt=setTimeout(draw,120)};
+draw();gv();onresize=()=>{clearTimeout(rt);rt=setTimeout(draw,120)};
 $('notes').innerHTML=[(ETF?`Every level is the ${IX} strike times ${MAP}. One ${IX} dollar is about ${f(A)} ${F} points, so read the levels as zones a few points wide.`:`Every level is the ${IX} level plus ${MAP}. The basis drifts by a point or two in a day, so read the levels as zones a few points wide.`),
  `All greeks are Black-Scholes from each contract\u2019s implied volatility (zero rates), computed on this computer at the index price implied by ${F} (last price mapped back to ${IX}), so the map follows the future in real time, also before the cash open.`,
  'Signs assume dealers are long calls and short puts. That is a convention, not a measurement, and it is least reliable for same-day options.',

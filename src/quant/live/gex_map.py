@@ -1,8 +1,9 @@
 """Live dealer map (ES from SPX, NQ from NDX): turns successive 0DTE chain snapshots into one HTML page that updates in place.
 
 Session keeps the snapshots of one run and, for each new one, builds the page data: the levels moved onto the future
-(index: level + basis; ETF: strike x ratio), gamma / vanna / charm per strike, and what changed since the previous snapshot, about five minutes
-ago and the first snapshot. Open interest does not change during the day, so "new positioning" is read from volume:
+(index: level + basis; ETF: strike x ratio), gamma / delta / vanna / charm / vega / theta per strike, and what changed since the previous snapshot, about five minutes
+ago and the first snapshot. set_term() adds the slower fetch of every expiry a few weeks ahead (the "All expiries"
+section): the same greeks per strike and per expiry, their totals through the session and a check against Schwab's. Open interest does not change during the day, so "new positioning" is read from volume:
 contracts traded per strike between two snapshots. Volume does not say who bought and who sold.
 """
 from __future__ import annotations
@@ -26,7 +27,11 @@ POLL_MS = 250        # how often the open page looks for new data
 # is smaller too. The NQ figures are first settings, to be tuned on real runs.
 MOVES = {"/ES": dict(flip=3.0, fut=5.0, net=0.25), "/NQ": dict(flip=10.0, fut=20.0, net=0.05)}
 # page values shown with their change against the previous fetch
-DELTA_KEYS = ("futLast", "spot", "indexQuote", "flip", "callWall", "putWall", "cwSize", "pwSize", "net", "cg", "pg", "vex", "chx", "callVol", "putVol")
+DELTA_KEYS = ("futLast", "spot", "indexQuote", "flip", "callWall", "putWall", "cwSize", "pwSize", "net", "cg", "pg", "vex", "chx",
+              "dxx", "vgx", "thx", "callVol", "putVol")
+TERM_HALF_WIDTH = 0.06   # share of the price each side of it shown on the all-expiries ladder
+TERM_ROWS = 120          # strikes on that ladder at most (the nearest ones with open interest)
+TERM_GREEKS = dict(gex="gx", dex="dx", vanna="vx", charm="ch", vega="vg", theta="th")   # column -> short page key
 
 
 def _lvl(snap: dict, key: str) -> float | None:
@@ -46,6 +51,28 @@ class Session:
         self.n = 0                    # snapshots taken in this run
         self.hist: list[dict] = []    # one point per snapshot for the level history
         self.last_m: dict | None = None   # the previous snapshot's page values, for the per-fetch deltas
+        self.term: dict | None = None     # the latest all-expiries greeks, as the page shows them (set_term)
+        self.term_hist: list[dict] = []   # their totals at every fetch
+
+    def set_term(self, now: datetime, g: dict, spot: float, days: int, every_s: float) -> dict:
+        """Keep the latest multi-expiry greeks (quant.live.gex.term_greeks at `spot`) for the page: the strikes near
+        the price, every expiry, the totals and their history, in $M (delta and gamma in $M as well)."""
+        st, ex, tot = g["strikes"], g["expiries"], g["totals"]
+        near = st[(st.index >= spot * (1 - TERM_HALF_WIDTH)) & (st.index <= spot * (1 + TERM_HALF_WIDTH))]
+        if len(near) > TERM_ROWS:
+            keep = (near.index.to_series() - spot).abs().sort_values(kind="stable").index[:TERM_ROWS]
+            near = near.loc[sorted(keep)]
+        rows = [dict(k=float(k), co=int(r.call_oi), po=int(r.put_oi), **{v: _f(r[c] / 1e6) for c, v in TERM_GREEKS.items()})
+                for k, r in near.iterrows()]
+        exps = [dict(e=str(e)[:10], dte=int(r.dte), oi=int(r.oi), iv=_f(r.atm_iv), **{v: _f(r[c] / 1e6) for c, v in TERM_GREEKS.items()})
+                for e, r in ex.iterrows()]
+        tm = {v: _f(tot[c] / 1e6) for c, v in TERM_GREEKS.items()}
+        self.term_hist.append(dict(t=now.strftime("%H:%M:%S"), **tm))
+        step = -(-len(self.term_hist) // HIST)
+        self.term = dict(asof=now.isoformat(timespec="seconds"), clock=now.strftime("%H:%M:%S"), spot=_f(spot), days=days,
+                         every=_f(every_s, 0), contracts=tot["contracts"], expiries=tot["expiries"], last=exps[-1]["e"] if exps else None,
+                         tot=tm, check=g["check"], R=rows, X=exps, H=self.term_hist[::-1][::step][::-1])
+        return self.term
 
     def _back(self, minutes: float) -> dict | None:
         """The snapshot closest to `minutes` before the latest one (None when the run is younger than that)."""
@@ -81,7 +108,8 @@ class Session:
             keep = (live.index.to_series() - spot).abs().sort_values(kind="stable").index[:MAX_ROWS]
             near = near.loc[sorted(keep)]
         rows = [dict(k=float(k), cg=_f(r.call_gex / 1e6, 1), pg=_f(r.put_gex / 1e6, 1), net=_f((r.call_gex + r.put_gex) / 1e6, 1),
-                     vx=_f(r.vanna / 1e6), ch=_f(r.charm / 1e6), co=int(r.call_oi), po=int(r.put_oi), cv=int(r.call_volume),
+                     vx=_f(r.vanna / 1e6), ch=_f(r.charm / 1e6), dx=_f(r.dex / 1e6), vg=_f(r.vega / 1e6), th=_f(r.theta / 1e6),
+                     co=int(r.call_oi), po=int(r.put_oi), cv=int(r.call_volume),
                      pv=int(r.put_volume), dc1=int(r.dc1), dp1=int(r.dp1), dc5=int(r.dc5), dp5=int(r.dp5), dc0=int(r.dc0), dp0=int(r.dp0))
                 for k, r in near.iterrows()]
         win = "5" if five is not None else "1"
@@ -100,12 +128,13 @@ class Session:
                  callVol=int(table.call_volume.sum()), putVol=int(table.put_volume.sum()),
                  topCall=z.get("top_call_oi") or "", topPut=z.get("top_put_oi") or "",
                  cg=_f(table.call_gex.sum() / 1e6, 1), pg=_f(table.put_gex.sum() / 1e6, 1), vex=_f(table.vanna.sum() / 1e6),
-                 chx=_f(table.charm.sum() / 1e6), fetchS=_f(fetch_s, 1), every=_f(self.every_s, 1),
+                 chx=_f(table.charm.sum() / 1e6), dxx=_f(table.dex.sum() / 1e6), vgx=_f(table.vega.sum() / 1e6),
+                 thx=_f(table.theta.sum() / 1e6), fetchS=_f(fetch_s, 1), every=_f(self.every_s, 1),
                  snaps=self.n, first=first["t"].strftime("%H:%M"), win=("5 minutes" if win == "5" else "1 snapshot"),
                  prevClock=prev["t"].strftime("%H:%M:%S") if prev else None)
         m["prev"] = {k: self.last_m.get(k) for k in DELTA_KEYS} if self.last_m else None
         self.last_m = m
-        return dict(M=m, R=rows, movers=movers, H=hist, notes=self.notes(win))
+        return dict(M=m, R=rows, movers=movers, H=hist, notes=self.notes(win), T=self.term)
 
     def notes(self, win: str) -> list[str]:
         """Plain sentences on what moved: against five minutes ago when the run is that old, and against the start."""

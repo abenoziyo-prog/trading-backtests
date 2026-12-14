@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the live GEX map at 06:25 New York on weekdays
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 06:25:00 America/New_York
+Persistent=true
+
+[Install]
+WantedBy=timers.target

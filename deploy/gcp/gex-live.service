@@ -1,0 +1,12 @@
+[Unit]
+Description=Live GEX dealer map (ES + NQ), weekdays until 16:15 New York
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/deploy/gcp/run_map.sh
+Restart=on-failure
+RestartSec=30

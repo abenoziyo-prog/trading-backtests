@@ -331,6 +331,6 @@ $('tbl').innerHTML='<tr><th>'+F+' level</th><th>'+IX+' strike</th><th>Net GEX ($
 }
 window.__gex=D=>{const id=D.M.asof+'/'+D.M.snaps;if(id===seen)return;seen=id;document.getElementById('tip').hidden=true;paint(D)};
 __gex(/*DATA*/null);
-setInterval(()=>{const s=document.createElement('script');s.src='__DATA_JS__?t='+Date.now();s.onload=s.onerror=()=>s.remove();document.head.appendChild(s)},__POLL__);
+setInterval(()=>{const s=document.createElement('script');s.src='__DATA_JS__'+(location.protocol==='file:'?'?t='+Date.now():'');s.onload=s.onerror=()=>s.remove();document.head.appendChild(s)},__POLL__);
 </script>
 </body></html>

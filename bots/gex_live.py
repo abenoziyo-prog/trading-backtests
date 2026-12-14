@@ -95,6 +95,7 @@ from __future__ import annotations
 import argparse
 import csv
 import os
+import signal
 import sys
 import threading
 import time
@@ -1009,6 +1010,13 @@ def main() -> None:
     if a.rec is not None:
         print(f"Recording every snapshot under {snap.OUT / 'rec'} (scripts/load_live_data.py reads it; --no-record turns it off)", flush=True)
     halt = threading.Event()
+
+    def stop(*_):   # systemctl stop / restart sends SIGTERM: end like Ctrl-C, so the recorder writes what it holds
+        raise KeyboardInterrupt
+    try:
+        signal.signal(signal.SIGTERM, stop)
+    except ValueError:   # not the main thread (tests)
+        pass
     page = snap.OUT / "live" / setting(jobs[0][0], "frame")   # with BOTH: live_map.html, which shows ES and NQ
     if len(jobs) > 1:
         print(f"ES and NQ in one process: one page, {page}\n", flush=True)

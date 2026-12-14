@@ -89,12 +89,18 @@ class Session:
         keep = (self.lookback_min + 10) * 60
         return [p for p in ser if (now - (p["t"] if isinstance(p, dict) else p[0])).total_seconds() <= keep]
 
-    def matrix(self, now: datetime, flip: float | None, spot: float) -> dict | None:
+    def matrix(self, now: datetime, flip: float | None, spot: float, today_gamma: float = 0.0, today_vanna: float = 0.0,
+               today_charm: float = 0.0) -> dict:
         """The gamma x vanna grid and the other greek combinations (greek_matrix), from the latest all-expiries greeks
-        and the price and ATM implied vol over the lookback window. None before the first greeks fetch. The implied
-        vol is the ATM vol of the nearest expiry at least one day out (today's is dominated by the hours left)."""
+        and the price and ATM implied vol over the lookback window. The implied vol is the ATM vol of the nearest expiry
+        at least one day out (today's is dominated by the hours left). Before the first all-expiries fetch (or with that
+        fetch off) the grid is still drawn, from today's expiry (`today_*`, $), with the price direction only."""
+        today = dict(gamma=today_gamma, vanna=today_vanna)
         if not self.term_ser:
-            return None
+            gv = gamma_vanna(today_gamma, today_vanna, self.px_ser, [], None, now, self.lookback_min)
+            gv["combos"] = combos(today_gamma, today_vanna, today_charm, spot, flip, None, None, now)
+            gv.update(fetched=None, source="today", today=today)
+            return gv
         last = self.term_ser[-1]
         ref = next((e for e in sorted(last["iv"]) if last["dte"].get(e, 0) >= 1), None) or next(iter(sorted(last["iv"])), None)
         ivs = [(p["t"], p["iv"][ref]) for p in self.term_ser if ref in p["iv"]]
@@ -105,7 +111,7 @@ class Session:
             trend = gv["iv"]["chg"] / gv["iv"]["minutes"] * 60
         today = next((last["iv"][e] for e in sorted(last["iv"]) if last["dte"].get(e) == 0), None)
         gv["combos"] = combos(last["gex"], last["vanna"], last["charm"], spot, flip, today, trend, now)
-        gv["fetched"] = last["t"].strftime("%H:%M:%S")
+        gv.update(fetched=last["t"].strftime("%H:%M:%S"), source="all", today=today)
         return gv
 
     def _back(self, minutes: float) -> dict | None:
@@ -170,7 +176,8 @@ class Session:
         m["prev"] = {k: self.last_m.get(k) for k in DELTA_KEYS} if self.last_m else None
         self.last_m = m
         return dict(M=m, R=rows, movers=movers, H=hist, notes=self.notes(win), T=self.term,
-                    GV=self.matrix(now, z.get("gamma_flip"), spot))
+                    GV=self.matrix(now, z.get("gamma_flip"), spot, float(z.get("net_gex") or 0.0),
+                                   float(table.vanna.sum()), float(table.charm.sum())))
 
     def notes(self, win: str) -> list[str]:
         """Plain sentences on what moved: against five minutes ago when the run is that old, and against the start."""

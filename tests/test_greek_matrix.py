@@ -114,8 +114,9 @@ def test_the_map_carries_the_grid_after_two_greeks_fetches(tmp_path):
     for i, (spot, bump) in enumerate(((6800.0, 0.0), (6790.0, 0.5))):
         now = t + timedelta(minutes=15 * i)
         cc = c.assign(iv=c.iv + bump)
-        if i == 0:
-            assert ses.add(now, zero_dte(cc, spot, now, "$SPX"), strike_table(cc, spot, now), spot + 40, 40.0, "test")["GV"] is None
+        if i == 0:   # before the first all-expiries fetch the grid is drawn from today's expiry, without a current cell
+            g0 = ses.add(now, zero_dte(cc, spot, now, "$SPX"), strike_table(cc, spot, now), spot + 40, 40.0, "test")["GV"]
+            assert g0["source"] == "today" and len(g0["cells"]) == 4 and g0["cur"] is None and "Needs two price" in g0["read"]
         ses.set_term(now, term_greeks(cc, spot, now), spot, 14, 60.0)
         d = ses.add(now, zero_dte(cc, spot, now, "$SPX"), strike_table(cc, spot, now), spot + 40, 40.0, "test")
     g = d["GV"]
@@ -123,3 +124,23 @@ def test_the_map_carries_the_grid_after_two_greeks_fetches(tmp_path):
     assert g["cur"]["price"] == -1 and g["cur"]["vol"] == 1 and len(g["cells"]) == 4 and len(g["combos"]) == 3
     html = render(d)
     assert '"GV":{' in html and "gamma &times; vanna" in html
+
+
+def test_price_only_before_a_second_implied_vol_reading():
+    prices = series(T0, 60, [6840.0, 6835.0, 6830.0])
+    g = gamma_vanna(4.3e9, 2.2e8, prices, [(T0, 14.0)], "2026-12-15", prices[-1][0], minutes=15)
+    assert g["cur"] == dict(price=-1, vol=None, weak=True) and g["iv"] is None and g["flows"]["vanna"] is None
+    assert g["flows"]["gamma"] > 0 and "price falling" in g["read"] and g["gammaSide"] == "long"
+
+
+def test_the_grid_shows_from_the_first_snapshots_without_the_greeks_fetch():
+    from test_greeks import chain
+    from quant.live.gex_map import Session, render
+    c = contracts(chain())
+    ses, t = Session("/ES", 1.0), datetime(2026, 12, 14, 9, 17, tzinfo=NY)
+    for i, spot in enumerate((6800.0, 6801.0)):
+        now = t + timedelta(seconds=i)
+        d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test")
+    g = d["GV"]
+    assert g["source"] == "today" and g["cur"]["price"] == 1 and g["cur"]["vol"] is None and len(g["combos"]) == 1
+    assert '"GV":{' in render(d)

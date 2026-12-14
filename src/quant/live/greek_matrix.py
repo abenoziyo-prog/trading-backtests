@@ -101,10 +101,19 @@ def gamma_vanna(gamma: float, vanna: float, prices: list[tuple[datetime, float]]
     for name, ser in (("gammaChg", gammas), ("vannaChg", vannas)):
         ch = _change(ser or [], now, minutes)
         out[name] = None if ch is None else ch[0] - ch[1]
-    if px is None or iv is None:
-        out.update(cur=None, px=None, iv=None, read="Needs two greeks fetches and two price snapshots to place the market on the grid.")
+    if px is None:
+        out.update(cur=None, px=None, iv=None, flows=None, read="Needs two price snapshots to place the market on the grid.")
         return out
     pct = (px[0] / px[1] - 1) * 100 if px[1] else 0.0
+    if iv is None:   # price direction only: the column is known, the row waits for a second implied-vol reading
+        pdir = 1 if pct >= 0 else -1
+        out["px"] = dict(now=px[0], then=px[1], chg=px[0] - px[1], pct=pct, minutes=px[2], flat=abs(pct) < PX_FLAT)
+        out.update(iv=None, cur=dict(price=pdir, vol=None, weak=True), flows=dict(gamma=-gamma * pct, vanna=None, net=None, bigger=None))
+        out["read"] = (f"Over the last {px[2]:.0f} minutes price is {'up' if pdir > 0 else 'down'} {abs(pct):.2f}%, so the market "
+                       f"is in the \u201cprice {'rising' if pdir > 0 else 'falling'}\u201d column; dealer gamma hedging of "
+                       f"{_money(-gamma * pct)}. The row (implied vol rising or falling) needs two readings of the ATM implied "
+                       f"vol from the all-expiries greeks fetch (one a minute).")
+        return out
     div = iv[0] - iv[1]
     pdir, vdir = (1 if pct >= 0 else -1), (1 if div >= 0 else -1)
     out["px"] = dict(now=px[0], then=px[1], chg=px[0] - px[1], pct=pct, minutes=px[2], flat=abs(pct) < PX_FLAT)

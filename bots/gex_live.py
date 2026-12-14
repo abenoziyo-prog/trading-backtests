@@ -64,6 +64,12 @@ changes; the gamma and vanna flips of all expiries as levels. --matrix-minutes (
 size of the hedges. Next to it: gamma x time (charm), gamma x expected move and the passive
 (charm + vanna) flow, each with one line on what it means for price action.
 
+Research recording (quant.live.recorder, on unless --no-record): every snapshot is saved in full under
+data/schwab/gex/rec/ with its send and receive times: the page's numbers, the per-strike inputs of today's greeks,
+every all-expiries fetch and, with --stream, every quote of the future. It is written by a background thread, one small
+file a minute merged per hour (about 110 MB a day). scripts/load_live_data.py and quant.live.livedata join it to ES
+prices; docs/LIVE_DATA.md lists the columns.
+
 The basis (future - index) is fixed when the run starts: outside cash hours it is taken at the last cash close (the
 future's 15:59 bar minus the chain's index price, which is that close); inside cash hours from the two live prices at
 the start. Start it before the open when possible. SPY has no basis: its strikes are moved onto /ES by the price ratio

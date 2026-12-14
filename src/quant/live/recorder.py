@@ -74,9 +74,12 @@ def clock(now: datetime, sent: datetime | None, recv: datetime | None) -> dict:
                 t_sent_ny=s.tz_convert(NY), t_recv_ny=r.tz_convert(NY))
 
 
-def flat(d: dict | None, prefix: str = "", out: dict | None = None, skip=(), text_max: int | None = TEXT_MAX) -> dict:
+def flat(d: dict | None, prefix: str = "", out: dict | None = None, skip=(), text_max: int | None = TEXT_MAX,
+         keep_none: bool = False) -> dict:
     """Scalar leaves of a nested dict as one flat row (`a.b` -> `a_b`); lists (and text longer than `text_max`) are
-    left out, numbers become floats so a column keeps one type across rows."""
+    left out, numbers become floats so a column keeps one type across rows. None is left out unless `keep_none` (a
+    missing value is empty in the file), so that a key that is None at one snapshot and a dict at another makes no
+    stray column."""
     out = {} if out is None else out
     for k, v in (d or {}).items():
         if k in skip:
@@ -90,7 +93,7 @@ def flat(d: dict | None, prefix: str = "", out: dict | None = None, skip=(), tex
             out[key] = float(v)
         elif isinstance(v, str) and (text_max is None or len(v) <= text_max):
             out[key] = v
-        elif v is None:
+        elif v is None and keep_none:
             out[key] = None
     return out
 
@@ -109,7 +112,7 @@ def snap_row(symbol: str, sid: int, ck: dict, data: dict, extra: dict) -> pd.Dat
     """One `snap` row: the clock, `extra` (price source, quote, basis reading...) and every number on the page."""
     m = data["M"]
     row = dict(symbol=symbol, snap_id=sid, **ck, **extra)
-    flat(m, "", row, SKIP_M, text_max=None)
+    flat(m, "", row, SKIP_M, text_max=None, keep_none=True)
     a, b = float(m.get("ratio") or 1.0), float(m.get("basis") or 0.0)
     for k in ("flip", "callWall", "putWall"):   # the levels on the future, as the page draws them
         row[f"fut_{k}"] = None if m.get(k) is None else round(float(m[k]) * a + b, 2)

@@ -73,6 +73,8 @@ def test_every_snapshot_is_recorded_with_its_clock_and_read_back(tmp_path):
     assert (one.call_oi == t0.loc[one.index].call_oi).all() and (one.call_volume == t0.loc[one.index].call_volume).all()
     ex = ld.read("term_exp", "SPX", "2026-12-15", root=tmp_path)
     assert list(ex.expiry) == ["2026-12-15", "2026-12-18", "ALL"] and ex.gex.iloc[-1] == g["totals"]["gex"]
+    assert {"gamma_flip", "vanna_flip", "check_vega_ratio"} <= set(ex)   # the all-expiries flips and the Schwab check
+    assert {"gv_read", "gv_stable_read", "gv_cell_label", "gv_gamma_time_charm_value", "notes"} <= set(s)   # both grid versions
     assert len(ld.read("term_strike", "SPX", "2026-12-15", root=tmp_path)) == len(g["strikes"])
     assert len(ld.read("term_chain", "SPX", "2026-12-15", root=tmp_path)) == 2 * 82 * 2
     q = ld.read("fut_quotes", "ES", "2026-12-15", root=tmp_path)
@@ -146,7 +148,7 @@ def test_the_live_loop_records_each_snapshot_without_changing_the_map(tmp_path, 
     t.start()
     csv = tmp_path / "gex_live.csv"
     deadline = _time.monotonic() + 30
-    while _time.monotonic() < deadline and not (csv.exists() and len(pd.read_csv(csv)) >= 3 and rec.ids.get(("term", "$SPX"))):
+    while _time.monotonic() < deadline and not (rec.ids.get(("snap", "$SPX"), 0) >= 3 and rec.ids.get(("term", "$SPX"))):
         _time.sleep(0.1)
     halt.set()
     t.join(10)

@@ -216,11 +216,18 @@ def correlations(p: pd.DataFrame, features: list[str] | None = None, method: str
     `p` (panel()). A first look only: overlapping windows inflate significance, so judge any finding on separate days."""
     fwd = [c for c in p if c.startswith("fwd_ret_")]
     feats = [c for c in (features or FEATURES) if c in p and pd.api.types.is_numeric_dtype(p[c])]
+    def corr(a: pd.Series, b: pd.Series) -> float:   # Spearman = Pearson on ranks (no scipy needed)
+        ok = a.notna() & b.notna()
+        if ok.sum() < 3:
+            return np.nan
+        a, b = a[ok], b[ok]
+        return a.rank().corr(b.rank()) if method == "spearman" else a.corr(b)
+
     rows = {}
+    dt = max(pd.Series(p.t_utc).diff().dt.total_seconds().median(), 1e-9)
     for f in feats:
-        rows[f] = {t: p[f].corr(p[t], method=method) for t in fwd}
+        rows[f] = {t: corr(p[f], p[t]) for t in fwd}
         for t in fwd:
             h = int(t[len("fwd_ret_"):-1])
-            step = max(1, int(round(h / max(pd.Series(p.t_utc).diff().dt.total_seconds().median(), 1e-9))))
-            rows.setdefault(f"d_{f}_{h}s", {})[t] = p[f].diff(step).corr(p[t], method=method)
+            rows.setdefault(f"d_{f}_{h}s", {})[t] = corr(p[f].diff(max(1, int(round(h / dt)))), p[t])
     return pd.DataFrame(rows).T

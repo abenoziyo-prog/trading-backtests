@@ -188,6 +188,9 @@ class LivePrice:
         self.connected = False      # subscribed and receiving; False while (re)connecting
         self.ticks = 0              # price updates received
         self.error: str | None = None   # why the last connection ended
+        self.bid: float | None = None   # the latest bid and ask (the stream sends them; the map itself uses `price`)
+        self.ask: float | None = None
+        self.on_quote = None            # optional callback(last, bid, ask) at every quote message (the recorder)
 
     def set(self, price: float) -> None:
         with self._lock:
@@ -200,8 +203,8 @@ class LivePrice:
 
 
 def handle_quote_message(msg: dict, symbol: str, live: LivePrice) -> None:
-    """LEVELONE_FUTURES messages -> live.price. A message carries only the fields that changed, so one without a
-    last price (a bid or ask update) is skipped. "/ES" also matches the dated contract symbol (e.g. /ESZ26)."""
+    """LEVELONE_FUTURES messages -> live.price (and live.bid / live.ask). A message carries only the fields that
+    changed, so one without a last price (a bid or ask update) leaves the price as it is. "/ES" also matches the dated contract symbol (e.g. /ESZ26)."""
     for item in msg.get("content", []):
         sym = str(item.get("key") or item.get("SYMBOL") or "").upper()
         if sym and sym != symbol.upper() and not sym.startswith(symbol.upper()):
@@ -209,6 +212,15 @@ def handle_quote_message(msg: dict, symbol: str, live: LivePrice) -> None:
         p = item.get("LAST_PRICE")
         if p is not None and float(p) > 0:
             live.set(float(p))
+        for k, attr in (("BID_PRICE", "bid"), ("ASK_PRICE", "ask")):
+            v = item.get(k)
+            if v is not None and float(v) > 0:
+                setattr(live, attr, float(v))
+        if live.on_quote is not None:
+            try:
+                live.on_quote(live.price, live.bid, live.ask)
+            except Exception:   # recording must never break the price feed
+                pass
 
 
 async def stream_price(client: ReadOnlyClient, symbol: str, live: LivePrice, stop: threading.Event, quiet_s: float = 60.0) -> None:

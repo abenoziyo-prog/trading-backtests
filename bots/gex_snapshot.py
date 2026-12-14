@@ -102,7 +102,9 @@ def fetch_side(client: ReadOnlyClient, symbol: str, day, contract_type) -> tuple
     r.raise_for_status()
     chain = r.json()
     del r
-    return contracts(drop_am_settled(chain)), spot_of(chain)
+    t = contracts(drop_am_settled(chain))
+    t.attrs["underlying"] = chain.get("underlying")   # the index quote (bid, ask, quote time) for the live recorder
+    return t, spot_of(chain)
 
 
 def fetch_0dte(client: ReadOnlyClient, symbol: str, now: datetime, lookahead: int = ZERO_DTE_LOOKAHEAD,

@@ -64,6 +64,12 @@ changes; the gamma and vanna flips of all expiries as levels. --matrix-minutes (
 size of the hedges. Next to it: gamma x time (charm), gamma x expected move and the passive
 (charm + vanna) flow, each with one line on what it means for price action.
 
+Research recording (quant.live.recorder, on unless --no-record): every snapshot is saved in full under
+data/schwab/gex/rec/ with its send and receive times: the page's numbers, the per-strike inputs of today's greeks,
+every all-expiries fetch and, with --stream, every quote of the future. It is written by a background thread, one small
+file a minute merged per hour (about 110 MB a day). scripts/load_live_data.py and quant.live.livedata join it to ES
+prices; docs/LIVE_DATA.md lists the columns.
+
 The basis (future - index) is fixed when the run starts: outside cash hours it is taken at the last cash close (the
 future's 15:59 bar minus the chain's index price, which is that close); inside cash hours from the two live prices at
 the start. Start it before the open when possible. SPY has no basis: its strikes are moved onto /ES by the price ratio
@@ -94,7 +100,7 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
 from pathlib import Path
 
@@ -108,6 +114,7 @@ import gex_snapshot as snap  # noqa: E402
 from quant.live.greek_matrix import LOOKBACK_MIN  # noqa: E402
 from quant.live.gex import atm_iv, cash_open, check_basis, contracts, futures_levels, spot_of, strike_table, term_greeks, zero_dte  # noqa: E402
 from quant.live.gex_map import Session, page_name, write, write_frame  # noqa: E402
+from quant.live.recorder import BAND, FLUSH_S, Recorder, underlying_quote  # noqa: E402
 from quant.live.schwab_feed import LivePrice, ReadOnlyClient, history_bars, make_client, run_price_stream  # noqa: E402
 
 NY = snap.NY
@@ -232,6 +239,7 @@ def fetch(client: ReadOnlyClient, symbol: str, now: datetime, state: dict, out: 
     if not parts or spot is None:
         raise ValueError(f"empty {symbol} chain for {state['day']}")
     c = pd.concat(parts, ignore_index=True)
+    c.attrs["underlying"] = next((p.attrs.get("underlying") for p in parts if p.attrs.get("underlying")), None)
     if state.get("saved") != f"{now:%H%M}":
         d.mkdir(parents=True, exist_ok=True)
         c.assign(spot=spot, asof=now.isoformat(timespec="seconds")).to_parquet(d / f"{now:%Y-%m-%d_%H%M}.parquet")
@@ -407,7 +415,9 @@ def cycle(client: ReadOnlyClient, ses: Session, symbol: str, now: datetime, stat
     c, note = prior_oi(client, symbol, now, state, out, c)
     z = zero_dte(c, spot, now, symbol)
     near = c[c.expiry == z.get("expiry")] if z.get("expiry") else c.iloc[:0]
-    data = ses.add(now, z, strike_table(c, spot, now), state["fut"], state["basis"], state["note"], index_quote, fetch_s,
+    table = strike_table(c, spot, now)
+    state["rec"] = (c, table)   # for the recorder (quant.live.recorder): the chain and per-strike table of this snapshot
+    data = ses.add(now, z, table, state["fut"], state["basis"], state["note"], index_quote, fetch_s,
                    state["ratio"], note, atm_iv(near[near.iv.notna()], spot) if len(near) else None)
     write(out / "live" / page_name(ses.future, ses.index), data)
     m = data["M"]
@@ -440,6 +450,21 @@ def grid_row(m: dict, gv: dict) -> dict:
                 b_px_gap_pct=None if st["pxGap"] is None else round(st["pxGap"], 4),
                 b_iv_gap=None if st["ivGap"] is None else round(st["ivGap"], 3), b_anchor=st["anchorLabel"],
                 b_flips=st["flips"], provisional=bool(gv.get("provisional")))
+
+
+def record(rec: Recorder, symbol: str, r: dict, data: dict, state: dict, chain, src: str | None, px,
+           live: LivePrice | None = None) -> None:
+    """Hand one snapshot to the recorder (quant.live.recorder): what cycle() computed plus where the future's price
+    came from (stream, request: the newest 1-minute candle's close, or index+basis between two requests), the time
+    of that price, the raw basis reading and the index quote of the chain answer. Only references are passed: the
+    rows are built in the recorder's own thread."""
+    c, table = state.get("rec", (None, None))
+    u = getattr(chain[0], "attrs", {}).get("underlying") if chain else None
+    extra = dict(fut_src=src, fut_px_t=pd.Timestamp(px[1]) if px else None, live_basis=state.get("live_basis"),
+                 asked=bool(r.get("asked")), **underlying_quote(u))
+    if live is not None:
+        extra.update(fut_bid=live.bid, fut_ask=live.ask)
+    rec.snapshot(symbol, r["now"], r.get("sent"), r.get("recv"), data, c, table, extra)
 
 
 def greek_requests(days: int, chunk: int = GREEKS_CHUNK) -> int:
@@ -604,6 +629,7 @@ def grab(client: ReadOnlyClient, runs: dict, future: str, now: datetime, out: Pa
     With ctl["index"] set and the cash market open, the price is asked for only every BASIS_EVERY seconds (asked=True);
     in between px is None and the caller derives it from the chain's index price (implied_price)."""
     t0, errors, px = time.monotonic(), [], None
+    sent = datetime.now(timezone.utc)
     p = live.get() if live else None
     px_job = None
     ctl = ctl if ctl is not None else {}
@@ -636,7 +662,8 @@ def grab(client: ReadOnlyClient, runs: dict, future: str, now: datetime, out: Pa
             chains[sym] = job.result()
         except Exception as exc:  # one bad answer must not end the run or the other symbol
             errors.append(f"{sym} chain: {repr(exc)[:160]}")
-    return dict(now=now, px=px, chains=chains, errors=errors, fetch_s=time.monotonic() - t0, asked=asked)
+    return dict(now=now, px=px, chains=chains, errors=errors, fetch_s=time.monotonic() - t0, asked=asked, sent=sent,
+                recv=datetime.now(timezone.utc))
 
 
 def stream_status(on: bool, live: LivePrice) -> str:
@@ -741,6 +768,9 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
     mine = pid_file(future)
     jump = setting(future, "basis_jump")
     live = LivePrice() if a.stream else None
+    rec: Recorder | None = getattr(a, "rec", None)
+    if live is not None and rec is not None:   # every quote of the future, as it arrives
+        live.on_quote = lambda last, bid, ask: rec.quote(future, datetime.now(timezone.utc), last, bid, ask)
     ctl = dict(index=not a.price_every_snapshot, px_at=-1e9, peers=1)
     going = futures_going(mine.parent, mine)
     ctl["peers"] = max(1, len(going))
@@ -821,9 +851,11 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
                 done_at = r["now"]
                 p = live.get() if live else None
                 px = (p, datetime.now(NY)) if p is not None else r["px"]
+                src = "stream" if p is not None else "request" if px is not None else None
                 imp = implied_price(runs, r["chains"])
                 if px is None and not r["asked"] and imp:      # between two price checks: index price + basis
                     px = (round(imp[0], 2), r["now"])
+                    src = "index+basis"
                 elif (px is not None and imp and ctl["index"] and cash_open(r["now"])
                       and r["now"].time() >= OPEN_SETTLE):   # a real price: renew the basis
                     st = runs[imp[1]][1]
@@ -840,7 +872,10 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
                     ses.every_s = every
                     try:
                         at = chain_spot(sym, imp, bool(ctl["index"] and cash_open(r["now"])), chain)
-                        lines.append(line(cycle(client, ses, sym, r["now"], state, snap.OUT, chain, px, r["fetch_s"], at)))
+                        data = cycle(client, ses, sym, r["now"], state, snap.OUT, chain, px, r["fetch_s"], at)
+                        lines.append(line(data))
+                        if rec is not None:
+                            record(rec, sym, r, data, state, chain, src, px, live)
                     except Exception as exc:
                         errors.append(f"{sym}: {repr(exc)[:160]}")
                 n_done += 1 if lines else 0
@@ -866,7 +901,10 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
                     try:
                         c, quote = job.result()
                         ses, st = runs[greek_sym]
-                        g = greeks_cycle(client, ses, greek_sym, datetime.now(NY), st, snap.OUT, a, (c, quote))
+                        g_at = datetime.now(NY)
+                        g = greeks_cycle(client, ses, greek_sym, g_at, st, snap.OUT, a, (c, quote))
+                        if rec is not None:
+                            rec.term(greek_sym, g_at, gk.get("sent"), gk.get("recv"), c, g, st.get("spot") or quote)
                         t, k = g["totals"], g["check"]
                         if a.verbose or not gk.get("said"):
                             say(f"{datetime.now(NY):%H:%M:%S}  greeks of {t['expiries']} {greek_sym} expiries, "
@@ -884,7 +922,9 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
                 if (gk["job"] is None and time.monotonic() - gk["at"] >= a.greeks_every and token_fresh(client)
                         and all("basis" in st for st in states())):
                     gk["at"] = time.monotonic()
+                    gk["sent"], gk["recv"] = datetime.now(timezone.utc), None
                     gk["job"] = slow.submit(fetch_term, client, greek_sym, datetime.now(NY), a.greeks_days, a.greeks_strikes)
+                    gk["job"].add_done_callback(lambda f: gk.__setitem__("recv", datetime.now(timezone.utc)))
             on = bool(live and live.get() is not None)
             if live is not None and (on != streaming or (not on and live.error != stream_err)):
                 stream_err = live.error
@@ -946,6 +986,12 @@ def main() -> None:
     ap.add_argument("--matrix-minutes", type=float, default=LOOKBACK_MIN,
                     help=f"lookback window of the gamma x vanna grid: price and ATM implied vol direction over this many "
                          f"minutes (default {LOOKBACK_MIN:.0f})")
+    ap.add_argument("--no-record", action="store_true",
+                    help="do not save every snapshot under data/schwab/gex/rec/ (quant.live.recorder; on by default)")
+    ap.add_argument("--record-band", type=float, default=BAND * 100,
+                    help=f"percent of the price each side of it whose strikes are saved per snapshot (default {BAND * 100:.0f}; 0 = all)")
+    ap.add_argument("--record-flush", type=float, default=FLUSH_S,
+                    help=f"seconds between the recorder's writes (default {FLUSH_S:.0f})")
     ap.add_argument("--until", default="16:15", help="New York time to stop at (HH:MM)")
     ap.add_argument("--open", action="store_true", help="open the page in the browser after the first snapshot")
     ap.add_argument("--verbose", action="store_true", help="print every cycle (default: a status line every 15 seconds)")
@@ -959,6 +1005,9 @@ def main() -> None:
     client = make_client(os.environ["SCHWAB_API_KEY"], os.environ["SCHWAB_APP_SECRET"], os.environ["SCHWAB_TOKEN_PATH"],
                          extra=ReadOnlyClient.MARKET_DATA)
     files = claim([f for f, _ in jobs])
+    a.rec = None if a.no_record else Recorder(snap.OUT / "rec", a.record_flush, a.record_band / 100.0)
+    if a.rec is not None:
+        print(f"Recording every snapshot under {snap.OUT / 'rec'} (scripts/load_live_data.py reads it; --no-record turns it off)", flush=True)
     halt = threading.Event()
     page = snap.OUT / "live" / setting(jobs[0][0], "frame")   # with BOTH: live_map.html, which shows ES and NQ
     if len(jobs) > 1:
@@ -984,6 +1033,9 @@ def main() -> None:
         halt.set()
         for t in threads:
             t.join(5)
+        if a.rec is not None:
+            a.rec.close()
+            print(a.rec.status(), flush=True)
         for mine in files:
             try:
                 if mine.read_text().strip() == str(os.getpid()):

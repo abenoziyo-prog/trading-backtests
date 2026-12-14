@@ -115,14 +115,14 @@ class Session:
                          gammas=[(p["t"], p["gex"]) for p in self.term_ser] if last else None,
                          vannas=[(p["t"], p["vanna"]) for p in self.term_ser] if last else None)
         st = self.cells.update(now, self.px_ser[-1][1], ivs[-1][1] if ivs else None, ref if ivs else None)
-        gv["state"] = st
+        # version A (cur / read, from gamma_vanna): the sign of the change over the lookback window; version B
+        # (stable): CellTracker, against the cash-open anchor with a dead band and a hold. Both are shown and logged.
+        sb = dict(state=st, cur=None, read="Waiting for an implied vol reading to pick the cell.")
         if st["price"] is not None and st["vol"] is not None:
             c = cell(g, v, st["price"], st["vol"])
-            gv["cur"] = dict(price=st["price"], vol=st["vol"], weak=not (st["firm"]["price"] and st["firm"]["vol"]))
-            gv["read"] = describe(st, g, v, c, {}, self.future.lstrip("/"))
-        else:
-            gv["cur"] = None
-            gv["read"] = "Waiting for an implied vol reading to pick the cell."
+            sb.update(cur=dict(price=st["price"], vol=st["vol"], weak=not (st["firm"]["price"] and st["firm"]["vol"])),
+                      read=describe(st, g, v, c, {}, self.future.lstrip("/")))
+        gv["stable"] = sb
         trend = None   # vol points per hour: the implied vol's move from its anchor, once 15 minutes have passed
         mins = (now - self.cells.anchor_t).total_seconds() / 60 if self.cells.anchor_t else 0.0
         if st["ivGap"] is not None and mins >= 15:

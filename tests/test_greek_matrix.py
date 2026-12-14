@@ -1,5 +1,6 @@
 """The gamma x vanna grid and the other greek combinations of the live map (quant.live.greek_matrix)."""
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -124,9 +125,11 @@ def test_one_cell_from_the_first_snapshots_like_the_screenshot():
         now, spot = t + timedelta(seconds=i), 6800.0 - 1.36 * i / 60
         d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test", atm_iv=14.0 + 0.004 * i)
     g = d["GV"]
-    assert g["provisional"] and g["state"]["ivSrc"] == "2026-12-14" and g["source"] == "all"   # one fetch: 0DTE vol stands in
-    assert g["cur"]["price"] == -1 and g["cur"]["weak"] and g["state"]["flips"] == 0
-    assert "at the start of the run, 09:26)" in g["read"] and "Lean only" in g["read"]
+    b = g["stable"]
+    assert g["provisional"] and b["state"]["ivSrc"] == "2026-12-14" and g["source"] == "all"   # one fetch: 0DTE vol stands in
+    assert b["cur"]["price"] == -1 and b["cur"]["weak"] and b["state"]["flips"] == 0
+    assert "at the start of the run, 09:26)" in b["read"] and "Lean only" in b["read"]
+    assert g["cur"]["price"] == -1 and g["cur"]["vol"] == 1   # version A: the window's sign
     assert {lv["name"] for lv in g["levels"]} >= {"Gamma flip, today\u2019s expiry"}
     assert '"GV":{' in render(d)
 
@@ -194,3 +197,25 @@ def test_the_grid_shows_from_the_first_snapshots_without_the_greeks_fetch():
     g = d["GV"]
     assert g["source"] == "today" and g["provisional"] and g["cur"]["price"] == 1 and g["cur"]["weak"]
     assert '"GV":{' in render(d)
+
+
+def test_both_versions_are_on_the_page_and_logged(tmp_path):
+    import importlib.util
+    from test_greeks import chain
+    from quant.live.gex_map import Session, render
+    spec = importlib.util.spec_from_file_location("gex_live_grid", Path(__file__).parents[1] / "bots" / "gex_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+    c = contracts(chain())
+    ses, t = Session("/ES", 1.0), datetime(2026, 12, 14, 9, 32, tzinfo=NY)
+    for i in range(240):
+        now, spot = t + timedelta(seconds=i), 6800.0 + 0.1 * i
+        d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test", atm_iv=14.0 - 0.003 * i)
+        live.append_row(tmp_path / "gex_grid.csv", live.grid_row(d["M"], d["GV"]))
+    g = d["GV"]
+    assert g["cur"]["price"] == 1 and g["cur"]["vol"] == -1 and g["stable"]["cur"]["price"] == 1
+    log = pd.read_csv(tmp_path / "gex_grid.csv")
+    assert len(log) == 240 and log.a_cell.iloc[-1] == "+1,-1" and log.b_cell.iloc[-1] == "+1,-1"
+    assert log.b_anchor.iloc[-1] == "cash open, 09:32" and log.a_label.iloc[-1] == g["cells"][3]["label"]
+    html = render(d)
+    assert "gvA()" in html and "gvB()" in html and '"stable":{' in html

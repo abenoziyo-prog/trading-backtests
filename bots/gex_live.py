@@ -419,7 +419,27 @@ def cycle(client: ReadOnlyClient, ses: Session, symbol: str, now: datetime, stat
                fut_put_wall=None if m["putWall"] is None else round(m["putWall"] * a + b, 2),
                call_volume=m["callVol"], put_volume=m["putVol"], fetch_s=m["fetchS"])
     append_row(out / "gex_live.csv", row)
+    if data.get("GV"):
+        append_row(out / "gex_grid.csv", grid_row(m, data["GV"]))
     return data
+
+
+def grid_row(m: dict, gv: dict) -> dict:
+    """One line of gex_grid.csv: both versions of the gamma x vanna grid's current cell at this snapshot, with the
+    future's price and the ATM implied vol they are read from, so the two can be compared after the close.
+    Cells are "price,vol" with +1 rising / -1 falling (empty when none is picked)."""
+    st, sb, a = gv["stable"]["state"], gv["stable"]["cur"], gv.get("cur")
+    lab = lambda c: "" if not c else f"{c['price']:+d},{c['vol']:+d}"   # noqa: E731
+    name = lambda c: "" if not c else next(x["label"] for x in gv["cells"] if x["price"] == c["price"] and x["vol"] == c["vol"])   # noqa: E731
+    iv = gv.get("iv") or {}
+    return dict(asof=m["asof"], fut_last=m["futLast"], gamma=round(gv["gamma"]), vanna=round(gv["vanna"]),
+                iv_source=gv.get("ivExpiry"), atm_iv=None if not iv else round(iv["now"], 3),
+                a_cell=lab(a), a_label=name(a), a_weak=bool(a and a["weak"]),
+                a_px_pct=None if not gv.get("px") else round(gv["px"]["pct"], 4), a_iv_chg=None if not iv else round(iv["chg"], 3),
+                b_cell=lab(sb), b_label=name(sb), b_weak=bool(sb and sb["weak"]),
+                b_px_gap_pct=None if st["pxGap"] is None else round(st["pxGap"], 4),
+                b_iv_gap=None if st["ivGap"] is None else round(st["ivGap"], 3), b_anchor=st["anchorLabel"],
+                b_flips=st["flips"], provisional=bool(gv.get("provisional")))
 
 
 def greek_requests(days: int, chunk: int = GREEKS_CHUNK) -> int:

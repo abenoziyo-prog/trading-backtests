@@ -56,6 +56,12 @@ and the contracts are saved every GREEKS_SAVE_EVERY seconds under <SYMBOL>_TERM/
 out of the --rate budget (3 a minute at the defaults), so the 0DTE snapshot is that much slower (about 3%). Delta, vega
 and theta of today's expiry are on the page at every snapshot, next to vanna and charm, at no extra request.
 
+Gamma x vanna grid (quant.live.greek_matrix), from the same fetch: price falling / rising x implied vol rising /
+falling, the dealers' gamma and vanna hedge in each cell from the signs of their net all-expiries gamma and vanna, and
+the cell the market is in now from the change of the future's price and of the ATM implied vol (nearest expiry at least
+a day out) over --matrix-minutes (default 15). Next to it: gamma x time (charm), gamma x expected move and the passive
+(charm + vanna) flow, each with one line on what it means for price action.
+
 The basis (future - index) is fixed when the run starts: outside cash hours it is taken at the last cash close (the
 future's 15:59 bar minus the chain's index price, which is that close); inside cash hours from the two live prices at
 the start. Start it before the open when possible. SPY has no basis: its strikes are moved onto /ES by the price ratio
@@ -97,6 +103,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "bots"))
 
 import gex_snapshot as snap  # noqa: E402
+from quant.live.greek_matrix import LOOKBACK_MIN  # noqa: E402
 from quant.live.gex import cash_open, check_basis, contracts, futures_levels, spot_of, strike_table, term_greeks, zero_dte  # noqa: E402
 from quant.live.gex_map import Session, page_name, write, write_frame  # noqa: E402
 from quant.live.schwab_feed import LivePrice, ReadOnlyClient, history_bars, make_client, run_price_stream  # noqa: E402
@@ -716,7 +723,8 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
     ctl["peers"] = max(1, len(going))
     if live is not None:
         threading.Thread(target=run_price_stream, args=(client, future, live, halt), daemon=True).start()
-    runs = {sym: (Session(SOURCES[sym], 1.0, index=sym.strip("$")), {}) for sym in symbols}
+    lookback = float(getattr(a, "matrix_minutes", LOOKBACK_MIN))
+    runs = {sym: (Session(SOURCES[sym], 1.0, index=sym.strip("$"), lookback_min=lookback), {}) for sym in symbols}
     for k, v in (("greeks_every", 0.0), ("greeks_days", GREEKS_DAYS), ("greeks_strikes", GREEKS_STRIKES)):
         if not hasattr(a, k):   # arguments built by hand (tests): the greeks fetch is off unless asked for
             setattr(a, k, v)
@@ -912,6 +920,9 @@ def main() -> None:
                     help=f"calendar days of expiries in that fetch, today's included (default {GREEKS_DAYS})")
     ap.add_argument("--greeks-strikes", type=int, default=GREEKS_STRIKES,
                     help=f"strikes around the price in that fetch, both sides together (default {GREEKS_STRIKES})")
+    ap.add_argument("--matrix-minutes", type=float, default=LOOKBACK_MIN,
+                    help=f"lookback window of the gamma x vanna grid: price and ATM implied vol direction over this many "
+                         f"minutes (default {LOOKBACK_MIN:.0f})")
     ap.add_argument("--until", default="16:15", help="New York time to stop at (HH:MM)")
     ap.add_argument("--open", action="store_true", help="open the page in the browser after the first snapshot")
     ap.add_argument("--verbose", action="store_true", help="print every cycle (default: a status line every 15 seconds)")

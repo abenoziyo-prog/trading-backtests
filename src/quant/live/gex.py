@@ -440,11 +440,27 @@ def strike_table(c: pd.DataFrame, spot: float, asof: datetime) -> pd.DataFrame:
     return out.reindex(columns=cols).fillna(0.0).sort_index()
 
 
+def atm_iv(x: pd.DataFrame, spot: float) -> float:
+    """At-the-money implied volatility of one expiry's contracts, percent: calls and puts averaged per strike, then
+    interpolated linearly between the two strikes around `spot` (the nearest strike when the price is outside them),
+    so it moves smoothly with the price instead of jumping when another strike becomes the nearest."""
+    k = x.groupby("strike").iv.mean().dropna().sort_index()
+    if k.empty:
+        return float("nan")
+    lo, hi = k[k.index <= spot], k[k.index >= spot]
+    if lo.empty or hi.empty:
+        return float(k.iloc[(k.index.to_series() - spot).abs().argmin()])
+    k0, k1 = lo.index[-1], hi.index[0]
+    if k1 == k0:
+        return float(k[k0])
+    w = (spot - k0) / (k1 - k0)
+    return float(k[k0] * (1 - w) + k[k1] * w)
+
+
 def term_greeks(c: pd.DataFrame, spot: float, asof: datetime) -> dict:
     """The dealer exposures of every expiry in `c` (the slower multi-expiry fetch of the live map):
       strikes   per strike, all expiries added up: GREEKS columns plus call_oi, put_oi
-      expiries  per expiry: GREEKS columns, oi (contracts), dte (calendar days) and atm_iv (the implied volatility of
-                the strike nearest `spot`, calls and puts averaged, percent)
+      expiries  per expiry: GREEKS columns, oi (contracts), dte (calendar days) and atm_iv (atm_iv(), percent)
       totals    each of GREEKS over everything, plus contracts and expiries
       check     greek_check() against Schwab's own greeks"""
     x = exposures(c, spot, asof)
@@ -458,9 +474,7 @@ def term_greeks(c: pd.DataFrame, spot: float, asof: datetime) -> dict:
     exps = x.groupby("expiry")[g].sum()
     exps["oi"] = x.groupby("expiry").open_interest.sum()
     exps["dte"] = [(pd.Timestamp(e).date() - asof.date()).days for e in exps.index]
-    atm = x.assign(gap=(x.strike - spot).abs())
-    atm = atm[atm.gap == atm.groupby("expiry").gap.transform("min")]
-    exps["atm_iv"] = atm.groupby("expiry").iv.mean()
+    exps["atm_iv"] = pd.Series({e: atm_iv(q, spot) for e, q in x.groupby("expiry")})
     totals = {k: float(x[k].sum()) for k in g}
     totals.update(contracts=int(len(x)), expiries=int(x.expiry.nunique()))
     return dict(strikes=strikes.fillna(0.0).sort_index(), expiries=exps.sort_index(), totals=totals, check=greek_check(x))

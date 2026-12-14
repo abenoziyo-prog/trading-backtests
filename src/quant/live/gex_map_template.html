@@ -106,11 +106,17 @@ h2.sec{font-family:var(--display);font-size:18px;font-weight:600;margin:8px 0 -8
   <div id="hist"></div>
  </div>
 
- <h2 class="sec">Vanna and charm exposure</h2>
+ <h2 class="sec">Other greeks, today&rsquo;s expiry</h2>
  <div class="two">
   <div class="card"><h2>Vanna ($M of dealer delta per +1 vol point)</h2><p id="vtxt"></p><div id="vchart"></div></div>
   <div class="card"><h2>Charm ($M of dealer delta per hour)</h2><p id="ctxt"></p><div id="cchart"></div></div>
+  <div class="card"><h2>Vega ($M dealers gain per +1 vol point)</h2><p id="gtxt"></p><div id="gchart"></div></div>
+  <div class="card"><h2>Delta ($M of dealer delta)</h2><p id="dtxt"></p><div id="dchart"></div></div>
+  <div class="card"><h2>Theta ($M dealers gain per hour)</h2><p id="ttxt"></p><div id="tchart"></div></div>
  </div>
+
+ <h2 class="sec" id="termh">All expiries</h2>
+ <div id="term"><p class="sub">Waiting for the first fetch of every expiry (it runs on its own, slower interval).</p></div>
 
  <ul class="notes" id="notes"></ul>
  <details><summary>Table view</summary><div class="tw"><table id="tbl"></table></div></details>
@@ -132,7 +138,9 @@ function dl(a,b,scale,unit){if(!P||a==null||b==null)return'';const d=(a-b)/(scal
 const away=v=>{if(v==null||isNaN(v)||M.futLast==null)return'';const d=Math.round((v-M.futLast)*100)/100;return ` <em class="dl">(${d===0?'0':sg(d)} ${d>=0?'above':'below'})</em>`};
 const dk=(k,scale,unit)=>P?dl(M[k],P[k],scale,unit):'';
 const store={get(k,d){try{return localStorage.getItem('gexmap.'+k)||d}catch(e){return d}},set(k,v){try{localStorage.setItem('gexmap.'+k,v)}catch(e){}}};
-const S={mode:store.get('mode','split'),win:store.get('win',M.snaps>5?'5':'1')};
+const S={mode:store.get('mode','split'),win:store.get('win',M.snaps>5?'5':'1'),tg:store.get('tg','vg')}, T=D.T||null;
+const GK={gx:['Gamma','per 1% move'],dx:['Delta','of '+IX],vx:['Vanna','per vol point'],ch:['Charm','per hour'],vg:['Vega','per vol point'],th:['Theta','per hour']};
+if(!GK[S.tg])S.tg='vg';
 $('h1').textContent=`${F} dealer map from ${IX}, live`;
 document.title=`${F} from ${IX} (live)`;
 $('sub').textContent=`${IX} options expiring ${M.expiry} \u00b7 ${M.day} \u00b7 levels moved onto ${F} by ${MAP}`;
@@ -148,7 +156,7 @@ if(M.oiNote){const w=document.createElement('p');w.id='oinote';w.className='sub'
 if(M.thin){const w=document.createElement('p');w.id='thin';w.className='sub';w.innerHTML=`<b style="color:var(--dn)">Thin positioning:</b> only ${f0(M.callOi+M.putOi)} contracts of open interest in this expiry. Treat these levels as unreliable.`;$('levels').before(w)}
 $('regtxt').textContent=M.flip==null?'net gamma per 1% move. No flip found near price.':`net gamma per 1% move. ${F} is ${f(Math.abs(M.futLast-E(M.flip)))} points ${M.spot>=M.flip?'above':'below'} the flip.`;
 const firstOi=s=>{if(!s)return[null,null];const[k,v]=s.split('|')[0].split(':');return[+k,+v]}, tc=firstOi(M.topCall), tp=firstOi(M.topPut);
-const lv=[[F+' last','<i class="key"></i>',f(M.futLast)+dk('futLast'),IX+' equivalent '+f(M.spot)],['Gamma flip','<i class="key flip"></i>',f(E(M.flip))+(P?dl(E(M.flip),E(P.flip)):''),IX+' '+f(M.flip)],['Call wall','<i class="key box"></i>',f(E(M.callWall))+away(E(M.callWall)),IX+' '+f(M.callWall)+', '+(M.cwSize==null?'':f0(M.cwSize)+dk('cwSize')+' calls: ')+'open interest + today\u2019s volume'],['Put wall','<i class="key box neg"></i>',f(E(M.putWall))+away(E(M.putWall)),IX+' '+f(M.putWall)+', '+(M.pwSize==null?'':f0(M.pwSize)+dk('pwSize')+' puts: ')+'open interest + today\u2019s volume'],(ETF?['Ratio','',A.toFixed(4),F+' \u00f7 '+IX+', '+M.basisNote]:['Basis','',sg(B),M.basisNote]),[IX+' quote','',f(M.indexQuote)+dk('indexQuote'),'from Schwab, may be stale'],['Call GEX','',sg(M.cg/1e3)+'bn'+dk('cg',1e3,'bn'),'all strikes'],['Put GEX','',sg(M.pg/1e3)+'bn'+dk('pg',1e3,'bn'),'all strikes'],['Net vanna','',sg(M.vex)+'M'+dk('vex',1,'M'),'per +1 vol point'],['Net charm','',sg(M.chx)+'M'+dk('chx',1,'M'),'per hour'],['Volume today','',f0(M.callVol+M.putVol)+(P?dl(M.callVol+M.putVol,P.callVol+P.putVol):''),f0(M.callVol)+dk('callVol')+' calls, '+f0(M.putVol)+dk('putVol')+' puts'],['Largest OI','',f(E(tc[0]))+' / '+f(E(tp[0])),'call / put, on '+F]];
+const lv=[[F+' last','<i class="key"></i>',f(M.futLast)+dk('futLast'),IX+' equivalent '+f(M.spot)],['Gamma flip','<i class="key flip"></i>',f(E(M.flip))+(P?dl(E(M.flip),E(P.flip)):''),IX+' '+f(M.flip)],['Call wall','<i class="key box"></i>',f(E(M.callWall))+away(E(M.callWall)),IX+' '+f(M.callWall)+', '+(M.cwSize==null?'':f0(M.cwSize)+dk('cwSize')+' calls: ')+'open interest + today\u2019s volume'],['Put wall','<i class="key box neg"></i>',f(E(M.putWall))+away(E(M.putWall)),IX+' '+f(M.putWall)+', '+(M.pwSize==null?'':f0(M.pwSize)+dk('pwSize')+' puts: ')+'open interest + today\u2019s volume'],(ETF?['Ratio','',A.toFixed(4),F+' \u00f7 '+IX+', '+M.basisNote]:['Basis','',sg(B),M.basisNote]),[IX+' quote','',f(M.indexQuote)+dk('indexQuote'),'from Schwab, may be stale'],['Call GEX','',sg(M.cg/1e3)+'bn'+dk('cg',1e3,'bn'),'all strikes'],['Put GEX','',sg(M.pg/1e3)+'bn'+dk('pg',1e3,'bn'),'all strikes'],['Net vanna','',sg(M.vex)+'M'+dk('vex',1,'M'),'per +1 vol point'],['Net charm','',sg(M.chx)+'M'+dk('chx',1,'M'),'per hour'],['Net vega','',sg(M.vgx)+'M'+dk('vgx',1,'M'),'per +1 vol point'],['Net delta','',sg(M.dxx==null?null:M.dxx/1e3)+'bn'+dk('dxx',1e3,'bn'),'dealer delta, $ of '+IX],['Net theta','',sg(M.thx)+'M'+dk('thx',1,'M'),'per hour'],['Volume today','',f0(M.callVol+M.putVol)+(P?dl(M.callVol+M.putVol,P.callVol+P.putVol):''),f0(M.callVol)+dk('callVol')+' calls, '+f0(M.putVol)+dk('putVol')+' puts'],['Largest OI','',f(E(tc[0]))+' / '+f(E(tp[0])),'call / put, on '+F]];
 $('levels').innerHTML=lv.map(l=>`<div class="lv"><span>${l[1]}${l[0]}</span><b>${l[2]}</b><small>${l[3]}</small></div>`).join('');
 // what changed
 $('chgh').textContent=M.snaps<2?'First snapshot of this run: changes appear from the next one':`Most active strikes over the last ${M.win}, and level moves`;
@@ -157,29 +165,31 @@ const fresh=(v,oi)=>v>oi&&v>=50?'<span class="tag" title="volume today exceeds o
 $('mv').innerHTML=D.movers.length?'<tr><th>'+F+' level</th><th>'+IX+' strike</th><th>Calls traded</th><th>Puts traded</th><th>Calls today / OI</th><th>Puts today / OI</th></tr>'+D.movers.map(r=>`<tr><td><i class="swatch" style="background:var(--${r.dc>=r.dp?'pos':'neg'})"></i>${f(E(r.k))}</td><td>${f0(r.k)}</td><td class="${r.dc>=r.dp?'hot':''}">${f0(r.dc)}</td><td class="${r.dp>r.dc?'hot':''}">${f0(r.dp)}</td><td>${f0(r.cv)} / ${f0(r.co)}${fresh(r.cv,r.co)}</td><td>${f0(r.pv)} / ${f0(r.po)}${fresh(r.pv,r.po)}</td></tr>`).join(''):'';
 const vmx=R.reduce((a,r)=>Math.abs(r.vx)>Math.abs(a.vx)?r:a,R[0]||{vx:0,k:null}), cmx=R.reduce((a,r)=>Math.abs(r.ch)>Math.abs(a.ch)?r:a,R[0]||{ch:0,k:null});
 $('vtxt').innerHTML=`Total <b>${sg(M.vex)}M</b>. Under the convention, a 1 point rise in implied volatility adds that much to dealer delta, which they would hedge by ${M.vex>0?'selling':'buying'}. Largest level: <b>${f(E(vmx.k))}</b>.`;
+const big=k=>R.reduce((a,r)=>Math.abs(r[k])>Math.abs(a[k])?r:a,R[0]||{[k]:0,k:null});
+$('gtxt').innerHTML=`Total <b>${sg(M.vgx)}M</b>. Under the convention, dealers ${M.vgx>=0?'gain':'lose'} that much if implied volatility rises 1 point (they are ${M.vgx>=0?'long':'short'} volatility). Largest level: <b>${f(E(big('vg').k))}</b>.`;
+$('dtxt').innerHTML=`Total <b>${sg(M.dxx==null?null:M.dxx/1e3)}bn</b> of ${IX}. Under the convention, dealers are ${M.dxx>=0?'long':'short'} that much through the options, before any hedge. Largest level: <b>${f(E(big('dx').k))}</b>.`;
+$('ttxt').innerHTML=`Total <b>${sg(M.thx)}M</b> per hour. Under the convention, the dealers\u2019 options ${M.thx>=0?'gain':'lose'} that much each hour that passes with nothing else changing. Largest level: <b>${f(E(big('th').k))}</b>.`;
 $('ctxt').innerHTML=`Total <b>${sg(M.chx)}M</b> per hour. Under the convention, the passing of time ${M.chx<0?'removes':'adds'} that much dealer delta each hour, which they would hedge by ${M.chx<0?'buying':'selling'}. Largest level: <b>${f(E(cmx.k))}</b>.`;
-const rows=[...R].sort((a,b)=>b.k-a.k), tip=$('tip');
-const avg=rows.length>1?(rows[0].k-rows[rows.length-1].k)/(rows.length-1):5, tick=[5,10,25,50,100,250,500,1000].find(t=>t>=2.2*avg)||1000;
-const idx=new Map(rows.map((r,i)=>[r.k,i]));
-// position (in rows) of any price: exact on a strike, interpolated between two, null outside the ladder
-function pos(v){if(idx.has(v))return idx.get(v);for(let i=0;i<rows.length-1;i++)if(rows[i].k>=v&&v>=rows[i+1].k)return i+(rows[i].k-v)/(rows[i].k-rows[i+1].k);return null}
+const rows=[...R].sort((a,b)=>b.k-a.k), ROWS=rows, tip=$('tip');
 const nice=v=>{if(!(v>0))return 1;const p=Math.pow(10,Math.floor(Math.log10(v)));return [1,1.2,1.5,2,2.5,3,4,5,6,8,10].map(m=>m*p).find(m=>m>=v)};
 function bar(x0,w,pos,yy,hh,fill,op){if(!(w>0))return'';w=Math.max(w,1);const rr=Math.min(3,w/2);
  const d=pos?`M${x0},${yy}h${w-rr}a${rr},${rr} 0 0 1 ${rr},${rr}v${hh-2*rr}a${rr},${rr} 0 0 1 ${-rr},${rr}h${-(w-rr)}z`:`M${x0},${yy}h${-(w-rr)}a${rr},${rr} 0 0 0 ${-rr},${rr}v${hh-2*rr}a${rr},${rr} 0 0 0 ${rr},${rr}h${w-rr}z`;
  return `<path d="${d}" fill="var(--${fill})" opacity="${op}"/>`}
 // kind: gex | vol | vx | ch ; main = labels in the right margin
-function ladder(o){const box=$(o.el);if(!rows.length){box.textContent='No strikes with data near the price.';return}
+function ladder(o){const box=$(o.el), rows=o.rows||ROWS;if(!rows.length){box.textContent='No strikes with data near the price.';return}
+ const avg=rows.length>1?(rows[0].k-rows[rows.length-1].k)/(rows.length-1):5, tick=[5,10,25,50,100,250,500,1000].find(t=>t>=2.2*avg)||1000, idx=new Map(rows.map((r,i)=>[r.k,i]));
+ const pos=v=>{if(idx.has(v))return idx.get(v);for(let i=0;i<rows.length-1;i++)if(rows[i].k>=v&&v>=rows[i+1].k)return i+(rows[i].k-v)/(rows[i].k-rows[i+1].k);return null};
  const W=Math.max(280,Math.min(o.main?560:420,box.clientWidth||520)), nar=W<460, rh=o.main?12:11, mt=14, mb=26, ml=(nar?44:52)+(E(rows[0].k)>=10000?8:0), mr=o.main?(nar?118:140):14, H=mt+mb+rows.length*rh;
  if(o.kind==='vol'&&!rows.some(r=>r['dc'+S.win]+r['dp'+S.win]>0)){box.innerHTML='<p>No contracts traded near the price in this window.</p>';return}
  const y=k=>{const p=pos(k);return p==null?-999:mt+p*rh+rh/2}, two=(o.kind==='gex'&&S.mode==='split')||o.kind==='vol';
  const pr=r=>o.kind==='vol'?[r['dc'+S.win],-r['dp'+S.win]]:[r.cg,r.pg];
- const val=r=>o.kind==='gex'?r.net:o.kind==='vx'?r.vx:r.ch;
+ const val=r=>o.kind==='gex'?r.net:r[o.kind];
  const vmax=nice(Math.max(...rows.map(r=>two?Math.max(pr(r)[0],-pr(r)[1]):Math.abs(val(r))))), x0=ml+(W-ml-mr)/2, xs=(W-ml-mr)/2/vmax, x=v=>x0+v*xs;
  let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${o.aria}">`, lab='';
  for(let v=-vmax;v<=vmax+1e-9;v+=vmax/2){s+=`<line x1="${x(v)}" x2="${x(v)}" y1="${mt}" y2="${H-mb}" stroke="var(--grid)" stroke-width="1"/><text x="${x(v)}" y="${H-8}" text-anchor="middle">${o.kind==='vol'?f(Math.abs(v)):(v>0?'+':'')+f(v)}</text>`}
  rows.forEach(r=>{if(r.k%tick===0)s+=`<text x="${ml-8}" y="${y(r.k)+4}" text-anchor="end">${f0(E(r.k))}</text><line x1="${ml-4}" x2="${ml}" y1="${y(r.k)}" y2="${y(r.k)}" stroke="var(--muted)"/>`});
- const refs=[{v:M.spot,t:F+' last '+f(M.futLast),c:'var(--line)',d:''}];
- if(M.flip!=null)refs.push({v:M.flip,t:(nar?'Flip ':'Gamma flip ')+f(E(M.flip)),c:'var(--flip)',d:'6 4'});
+ const refs=[{v:o.term?T.spot:M.spot,t:F+' last '+f(M.futLast),c:'var(--line)',d:''}];
+ if(M.flip!=null&&!o.term)refs.push({v:M.flip,t:(nar?'Flip ':'Gamma flip ')+f(E(M.flip)),c:'var(--flip)',d:'6 4'});
  if(o.main){if(M.callWall!=null)refs.push({v:M.callWall+.01,t:'Call wall '+f0(E(M.callWall)),w:1});if(M.putWall!=null)refs.push({v:M.putWall,t:'Put wall '+f0(E(M.putWall)),w:1})}
  refs.sort((a,b)=>b.v-a.v);
  let last=-99;refs.forEach(r=>{const yy=y(r.v);if(yy<mt-2||yy>H-mb+2)return;r.ly=Math.max(yy,last+15);last=r.ly;
@@ -192,7 +202,7 @@ function ladder(o){const box=$(o.el);if(!rows.length){box.textContent='No strike
   s+=`<rect class="hit" data-i="${i}" x="${ml}" y="${y(r.k)-rh/2}" width="${W-ml-mr}" height="${rh}" fill="transparent"/>`});
  s+=`<line x1="${x0}" x2="${x0}" y1="${mt}" y2="${H-mb}" stroke="var(--muted)" stroke-width="1"/>`+lab+'</svg>';box.innerHTML=s;
  box.querySelectorAll('.hit').forEach(h=>{const r=rows[+h.dataset.i];
-  const show=e=>{tip.hidden=false;tip.innerHTML=`<b>${F} ${f(E(r.k))}</b> \u00b7 ${IX} ${f0(r.k)}<br>`+(o.kind==='gex'?`Net ${sg(r.net)}M<br>Calls ${sg(r.cg)}M \u00b7 OI ${f0(r.co)}<br>Puts ${sg(r.pg)}M \u00b7 OI ${f0(r.po)}`:o.kind==='vol'?`Calls: +${f0(r.dc1)} last, +${f0(r.dc5)} in 5 min, +${f0(r.dc0)} since start<br>Puts: +${f0(r.dp1)} last, +${f0(r.dp5)} in 5 min, +${f0(r.dp0)} since start<br>Today ${f0(r.cv)} calls \u00b7 ${f0(r.pv)} puts<br>OI ${f0(r.co)} calls \u00b7 ${f0(r.po)} puts`:o.kind==='vx'?`Vanna ${sg(r.vx)}M per vol point`:`Charm ${sg(r.ch)}M per hour`);tip.style.left=Math.max(4,Math.min(e.clientX+14,innerWidth-236))+'px';tip.style.top=(e.clientY+14)+'px'};
+  const show=e=>{tip.hidden=false;tip.innerHTML=`<b>${F} ${f(E(r.k))}</b> \u00b7 ${IX} ${f0(r.k)}<br>`+(o.kind==='gex'?`Net ${sg(r.net)}M<br>Calls ${sg(r.cg)}M \u00b7 OI ${f0(r.co)}<br>Puts ${sg(r.pg)}M \u00b7 OI ${f0(r.po)}`:o.kind==='vol'?`Calls: +${f0(r.dc1)} last, +${f0(r.dc5)} in 5 min, +${f0(r.dc0)} since start<br>Puts: +${f0(r.dp1)} last, +${f0(r.dp5)} in 5 min, +${f0(r.dp0)} since start<br>Today ${f0(r.cv)} calls \u00b7 ${f0(r.pv)} puts<br>OI ${f0(r.co)} calls \u00b7 ${f0(r.po)} puts`:`${GK[o.kind][0]} ${sg(r[o.kind])}M ${GK[o.kind][1]}`+(o.term?`<br>OI ${f0(r.co)} calls \u00b7 ${f0(r.po)} puts, all expiries`:''));tip.style.left=Math.max(4,Math.min(e.clientX+14,innerWidth-236))+'px';tip.style.top=(e.clientY+14)+'px'};
   h.addEventListener('pointermove',show);h.addEventListener('pointerdown',show);h.addEventListener('pointerleave',()=>tip.hidden=true)})}
 function history(){const H0=D.H, box=$('hist');$('hh').textContent=`${F} price and the levels, ${H0.length} snapshot${H0.length===1?'':'s'} since ${M.first} New York`;
  if(H0.length<2){box.innerHTML='<p>This chart needs at least two snapshots.</p>';return}
@@ -213,15 +223,44 @@ function draw(){
  document.querySelectorAll('.seg button').forEach(b=>b.setAttribute('aria-pressed',S[b.dataset.g]===b.dataset.v));
  $('lg1').innerHTML=(S.mode==='split'?'<span><i class="key box"></i>Call gamma</span><span><i class="key box neg"></i>Put gamma</span><span><i class="key net"></i>Net</span>':'<span><i class="key box"></i>Net positive</span><span><i class="key box neg"></i>Net negative</span>')+'<span><i class="key"></i>Last</span><span><i class="key flip"></i>Gamma flip</span>';
  ladder({el:'chart',kind:'gex',main:true,aria:'Gamma exposure by level'});ladder({el:'vol',kind:'vol',main:true,aria:'New volume by level'});
- ladder({el:'vchart',kind:'vx',aria:'Vanna exposure by level'});ladder({el:'cchart',kind:'ch',aria:'Charm exposure by level'});history()}
-document.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>{S[b.dataset.g]=b.dataset.v;store.set(b.dataset.g,b.dataset.v);draw()});
+ ladder({el:'vchart',kind:'vx',aria:'Vanna exposure by level'});ladder({el:'cchart',kind:'ch',aria:'Charm exposure by level'});
+ ladder({el:'gchart',kind:'vg',aria:'Vega exposure by level'});ladder({el:'dchart',kind:'dx',aria:'Delta exposure by level'});ladder({el:'tchart',kind:'th',aria:'Theta exposure by level'});history();term()}
+// the slower fetch of every expiry a few weeks ahead (D.T, null until its first answer)
+function term(){if(!T)return;const k=S.tg, g=GK[k], TR=[...T.R].sort((a,b)=>b.k-a.k), age=Math.round((Date.now()-new Date(T.asof).getTime())/1000), c=T.check||{};
+ $('termh').textContent=`All expiries to ${T.last||'n/a'} (${T.expiries} expiries, ${f0(T.contracts)} contracts)`;
+ if(!T.contracts){$('term').innerHTML=`<p class="sub">Fetched at ${T.clock} New York: no contract has open interest yet (Schwab sends it at about 06:30 New York). Fills in by itself.</p>`;return}
+ const ck=c.vega_ratio==null?'no contracts to compare':`vega \u00d7${c.vega_ratio}, theta \u00d7${c.theta_ratio}, delta ${c.delta_diff>=0?'+':''}${c.delta_diff} (median over ${f0(c.n)} contracts)`;
+ const tiles=Object.keys(GK).map(q=>`<div class="lv"><span>Net ${GK[q][0].toLowerCase()}</span><b>${q==='gx'||q==='dx'?sg(T.tot[q]==null?null:T.tot[q]/1e3)+'bn':sg(T.tot[q])+'M'}</b><small>${GK[q][1]}</small></div>`).join('');
+ const seg=Object.keys(GK).map(q=>`<button data-g="tg" data-v="${q}" aria-pressed="${q===k}">${GK[q][0]}</button>`).join('');
+ const xs=T.X.map(x=>`<tr><td>${x.e}</td><td>${x.dte}</td><td>${f0(x.oi)}</td><td>${x.iv==null?'n/a':f(x.iv)+'%'}</td>${Object.keys(GK).map(q=>`<td class="${q===k?'hot':''}">${f(x[q])}</td>`).join('')}</tr>`).join('');
+ $('term').innerHTML=`<p class="sub">Fetched <b>${T.clock}</b> New York (${age}s ago, every ${T.every}s) at ${IX} ${f(T.spot)}. Same convention as above (dealers long calls, short puts), summed over every expiry. Our Black-Scholes greeks against Schwab\u2019s own: ${ck}.</p>
+ <div class="levels" style="margin-top:8px">${tiles}</div>
+ <div class="two" style="margin-top:16px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
+  <div class="card"><h2>${g[0]} by level, all expiries ($M ${g[1]})</h2><div class="seg" role="group" aria-label="Greek">${seg}</div><div id="tchart2"></div></div>
+  <div class="card"><h2>Net ${g[0].toLowerCase()} through the session ($M)</h2><div id="thist"></div></div>
+ </div>
+ <div class="card" style="margin-top:16px"><h2>By expiry ($M)</h2>
+  <div class="tw"><table class="mv"><tr><th>Expiry</th><th>Days</th><th>OI</th><th>ATM IV</th>${Object.keys(GK).map(q=>`<th>${GK[q][0]}</th>`).join('')}</tr>${xs}</table></div>
+  <p style="margin-top:8px">Gamma per 1% move, delta in $ of ${IX}, vanna and vega per +1 vol point, charm and theta per hour. ATM IV: the strike nearest the price, calls and puts averaged.</p></div>`;
+ $('term').querySelectorAll('.seg button').forEach(b=>b.onclick=()=>{S.tg=b.dataset.v;store.set('tg',b.dataset.v);term()});
+ ladder({el:'tchart2',kind:k,rows:TR,term:true,aria:g[0]+' exposure by level, all expiries'});
+ // the selected total over the session
+ const H1=T.H.filter(h=>h[k]!=null), box=$('thist');if(H1.length<2){box.innerHTML='<p>This chart needs two fetches.</p>';return}
+ const W=Math.max(280,Math.min(420,box.clientWidth||420)), Ht=150, ml=52, mr=10, mt=8, mb=22, n=H1.length, v=H1.map(h=>h[k]);
+ let lo=Math.min(0,...v), hi=Math.max(0,...v);if(hi===lo){hi+=1;lo-=1}
+ const x=i=>ml+(W-ml-mr)*i/(n-1), y=q=>mt+(Ht-mt-mb)*(hi-q)/(hi-lo);
+ let sv=`<svg viewBox="0 0 ${W} ${Ht}" role="img" aria-label="Net ${g[0]} through the session"><line x1="${ml}" x2="${W-mr}" y1="${y(0)}" y2="${y(0)}" stroke="var(--muted)"/>`;
+ [hi,lo].forEach(q=>sv+=`<text x="${ml-6}" y="${y(q)+4}" text-anchor="end">${sg(Math.round(q))}</text>`);
+ sv+=`<text x="${ml}" y="${Ht-6}">${H1[0].t}</text><text x="${W-mr}" y="${Ht-6}" text-anchor="end">${H1[n-1].t}</text>`;
+ sv+=`<path d="${H1.map((h,i)=>(i?'L':'M')+x(i)+','+y(h[k])).join('')}" fill="none" stroke="var(--flip)" stroke-width="2"/></svg>`;box.innerHTML=sv}
+document.querySelectorAll('.seg button:not([data-g="tg"])').forEach(b=>b.onclick=()=>{S[b.dataset.g]=b.dataset.v;store.set(b.dataset.g,b.dataset.v);draw()});
 draw();onresize=()=>{clearTimeout(rt);rt=setTimeout(draw,120)};
 $('notes').innerHTML=[(ETF?`Every level is the ${IX} strike times ${MAP}. One ${IX} dollar is about ${f(A)} ${F} points, so read the levels as zones a few points wide.`:`Every level is the ${IX} level plus ${MAP}. The basis drifts by a point or two in a day, so read the levels as zones a few points wide.`),
- `Gamma, vanna and charm are computed at the index price implied by ${F} (last price mapped back to ${IX}), so the map follows the future in real time, also before the cash open.`,
+ `All greeks are Black-Scholes from each contract\u2019s implied volatility (zero rates), computed on this computer at the index price implied by ${F} (last price mapped back to ${IX}), so the map follows the future in real time, also before the cash open.`,
  'Signs assume dealers are long calls and short puts. That is a convention, not a measurement, and it is least reliable for same-day options.',
  'Open interest is the overnight figure and does not change during the day. Volume shows where trading happens, not whether dealers bought or sold.',
  'Ladders show the strikes nearest the price (up to 90, within about 2.65% of it). Totals in the tiles use every strike.'].map(s=>`<li>${s}</li>`).join('');
-$('tbl').innerHTML='<tr><th>'+F+' level</th><th>'+IX+' strike</th><th>Net GEX ($M)</th><th>Call GEX</th><th>Put GEX</th><th>Vanna</th><th>Charm</th><th>Call OI</th><th>Put OI</th><th>Call vol</th><th>Put vol</th><th>Calls 5m</th><th>Puts 5m</th></tr>'+rows.map(r=>`<tr><td>${f(E(r.k))}</td><td>${f0(r.k)}</td><td>${f(r.net)}</td><td>${f(r.cg)}</td><td>${f(r.pg)}</td><td>${f(r.vx)}</td><td>${f(r.ch)}</td><td>${f0(r.co)}</td><td>${f0(r.po)}</td><td>${f0(r.cv)}</td><td>${f0(r.pv)}</td><td>${f0(r.dc5)}</td><td>${f0(r.dp5)}</td></tr>`).join('');
+$('tbl').innerHTML='<tr><th>'+F+' level</th><th>'+IX+' strike</th><th>Net GEX ($M)</th><th>Call GEX</th><th>Put GEX</th><th>Delta</th><th>Vanna</th><th>Charm</th><th>Vega</th><th>Theta</th><th>Call OI</th><th>Put OI</th><th>Call vol</th><th>Put vol</th><th>Calls 5m</th><th>Puts 5m</th></tr>'+rows.map(r=>`<tr><td>${f(E(r.k))}</td><td>${f0(r.k)}</td><td>${f(r.net)}</td><td>${f(r.cg)}</td><td>${f(r.pg)}</td><td>${f(r.dx)}</td><td>${f(r.vx)}</td><td>${f(r.ch)}</td><td>${f(r.vg)}</td><td>${f(r.th)}</td><td>${f0(r.co)}</td><td>${f0(r.po)}</td><td>${f0(r.cv)}</td><td>${f0(r.pv)}</td><td>${f0(r.dc5)}</td><td>${f0(r.dp5)}</td></tr>`).join('');
 }
 window.__gex=D=>{const id=D.M.asof+'/'+D.M.snaps;if(id===seen)return;seen=id;document.getElementById('tip').hidden=true;paint(D)};
 __gex(/*DATA*/null);

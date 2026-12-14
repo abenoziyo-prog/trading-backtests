@@ -31,7 +31,8 @@ from quant.live.calendar import Calendar
 
 YEAR_MIN = 365 * 24 * 60
 COLS = ["put_call", "expiry", "dte", "strike", "open_interest", "volume", "iv", "gamma_schwab", "delta", "bid", "ask",
-        "mark", "multiplier"]
+        "mark", "multiplier", "vega_schwab", "theta_schwab", "settlement"]
+TEXT = ("put_call", "expiry", "settlement")   # the columns that are not numbers
 
 
 def contracts(chain: dict) -> pd.DataFrame:
@@ -47,13 +48,24 @@ def contracts(chain: dict) -> pd.DataFrame:
                                      volume=float(o.get("totalVolume") or 0), iv=float(o.get("volatility") or np.nan),
                                      gamma_schwab=float(o.get("gamma") or np.nan), delta=float(o.get("delta") or np.nan),
                                      bid=float(o.get("bid") or np.nan), ask=float(o.get("ask") or np.nan),
-                                     mark=float(o.get("mark") or np.nan), multiplier=float(o.get("multiplier") or 100)))
+                                     mark=float(o.get("mark") or np.nan), multiplier=float(o.get("multiplier") or 100),
+                                     vega_schwab=_num(o.get("vega")), theta_schwab=_num(o.get("theta")),
+                                     settlement=str(o.get("settlementType") or "").upper()))
     t = pd.DataFrame(rows, columns=COLS)
-    num = [k for k in COLS if k not in ("put_call", "expiry")]
+    num = [k for k in COLS if k not in TEXT]
     t[num] = t[num].astype(float)                               # an empty response must not turn columns into objects
     t.loc[(t.iv <= 0) | (t.iv > 500), "iv"] = np.nan          # Schwab marks missing values with -999 / NaN
     t.loc[t.gamma_schwab < 0, "gamma_schwab"] = np.nan
+    for k in ("vega_schwab", "theta_schwab"):                 # Schwab's "no value" marker
+        t.loc[t[k].abs() >= 999, k] = np.nan
     return t
+
+
+def _num(v) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return np.nan
 
 
 def years_left(expiry: pd.Series, asof: datetime) -> np.ndarray:
@@ -88,7 +100,7 @@ def gex_profile(c: pd.DataFrame, grid: np.ndarray, t: np.ndarray) -> np.ndarray:
 
 
 def summary(c: pd.DataFrame, spot: float, asof: datetime, symbol: str) -> dict:
-    num = [k for k in COLS if k not in ("put_call", "expiry")]
+    num = [k for k in COLS if k not in TEXT]
     c = c.astype({k: float for k in num if k in c})
     c = c[(c.open_interest > 0) & c.iv.notna() & (c.strike > 0)]
     # contracts that have expired by `asof` carry no gamma: earlier days, and today's once the 16:00 close has passed
@@ -159,7 +171,7 @@ def zero_dte(c: pd.DataFrame, spot: float, asof: datetime, symbol: str, top: int
     exp = nearest_expiry(c, asof)
     if exp is None:
         return {**out, "contracts": 0}
-    num = [k for k in COLS if k not in ("put_call", "expiry")]
+    num = [k for k in COLS if k not in TEXT]
     c = c.astype({k: float for k in num if k in c})
     c = c[(c.expiry == exp) & (c.strike > 0)]
     listed = len(c)        # contracts Schwab lists for the expiry; early in the morning their open interest is still 0
@@ -321,16 +333,98 @@ def check_basis(basis: float, index_price: float, day, future: str) -> tuple[flo
     return front, f"measured {basis:+.2f} is not near the carry estimate {front:+.2f}, which is used instead"
 
 
+HOUR = 1.0 / (365 * 24)   # one hour, in years
+GREEKS = ("gex", "dex", "vanna", "charm", "vega", "theta")   # the dealer exposures of exposures(), in this order
+
+
+def bs_greeks(spot, strike, iv, t, call) -> dict:
+    """Black-Scholes greeks of one option on one unit of the underlying, zero rate and dividend (as bs_gamma), from the
+    implied volatility `iv` in percent and the time to expiry `t` in years. Arrays in, arrays out.
+      delta   dV/dS (calls 0..1, puts -1..0)
+      gamma   d2V/dS2
+      vega    change of the option's value for +1 point of implied volatility (0.01)
+      theta   change of the option's value per calendar day of time passing (1/365 of a year; negative)
+      vanna   change of delta for +1 point of implied volatility
+      charm   change of delta per calendar day of time passing
+    Gamma, vega, theta, vanna and charm are the same for a call and a put of one strike (zero rate); delta differs by 1.
+    The time units follow Schwab's chain (vega per 1% of volatility, theta per day), so that the two can be compared
+    (greek_check)."""
+    spot, k = np.asarray(spot, float), np.asarray(strike, float)
+    sig, t = np.asarray(iv, float) / 100.0, np.asarray(t, float)
+    sd = sig * np.sqrt(t)
+    d1 = (np.log(spot / k) + 0.5 * sd ** 2) / sd
+    d2 = d1 - sd
+    phi = np.exp(-0.5 * d1 ** 2) / math.sqrt(2 * math.pi)
+    nd1 = 0.5 * (1.0 + np.vectorize(math.erf, otypes=[float])(d1 / math.sqrt(2)))
+    day = 1.0 / 365
+    return dict(delta=np.where(np.asarray(call, bool), nd1, nd1 - 1.0), gamma=phi / (spot * sd),
+                vega=spot * phi * np.sqrt(t) * 0.01, theta=-spot * phi * sig / (2 * np.sqrt(t)) * day,
+                vanna=-phi * d2 / sig * 0.01, charm=phi * d2 / (2 * t) * day)
+
+
+def exposures(c: pd.DataFrame, spot: float, asof: datetime) -> pd.DataFrame:
+    """One row per contract that is alive at `asof` and has open interest and an implied volatility, with the dealers'
+    exposure in dollars under the convention of this module (dealers long the calls, short the puts customers hold):
+      gex     dollars of the underlying dealers trade per 1% move (as gex_at)
+      dex     dealer delta in dollars of the underlying
+      vanna   dollars of dealer delta gained per +1 point of implied volatility
+      charm   dollars of dealer delta gained per hour of time passing
+      vega    dollars the dealers' options gain per +1 point of implied volatility
+      theta   dollars the dealers' options gain per hour of time passing
+    Columns kept from `c`: put_call, expiry, strike, open_interest, iv, delta (Schwab's), vega_schwab, theta_schwab;
+    plus t (years left) and the per-contract greeks bs_delta, bs_vega and bs_theta (per day) for greek_check.
+    AM-settled contracts (settlement "A") stop at the open of their expiry day, so on that day they are left out."""
+    c = c[(c.open_interest > 0) & c.iv.notna() & (c.strike > 0)].copy()
+    exp = pd.to_datetime(c.expiry).dt.date
+    am = c["settlement"].eq("A") if "settlement" in c else pd.Series(False, index=c.index)
+    live = (exp > asof.date()) | ((exp == asof.date()) & (asof.time() < time(16)) & ~am)
+    c = c[live].reset_index(drop=True)
+    for k in ("vega_schwab", "theta_schwab"):
+        if k not in c:
+            c[k] = np.nan
+    cols = ["put_call", "expiry", "strike", "open_interest", "iv", "delta", "vega_schwab", "theta_schwab", "t",
+            "bs_delta", "bs_vega", "bs_theta", *GREEKS]
+    if c.empty:
+        return pd.DataFrame(columns=cols)
+    t = years_left(c.expiry, asof)
+    call = (c.put_call == "CALL").to_numpy()
+    g = bs_greeks(spot, c.strike.to_numpy(), c.iv.to_numpy(), t, call)
+    pos = np.where(call, 1.0, -1.0) * c.open_interest.to_numpy() * c.multiplier.to_numpy()
+    per_hour = 24.0   # the greeks are per day; the exposures per hour
+    return c.assign(t=t, bs_delta=g["delta"], bs_vega=g["vega"], bs_theta=g["theta"],
+                    gex=pos * g["gamma"] * spot ** 2 * 0.01, dex=pos * g["delta"] * spot,
+                    vanna=pos * g["vanna"] * spot, charm=pos * g["charm"] / per_hour * spot,
+                    vega=pos * g["vega"], theta=pos * g["theta"] / per_hour)[cols]
+
+
+def greek_check(x: pd.DataFrame) -> dict:
+    """How this module's Black-Scholes greeks compare with the ones Schwab sends in the same chain, on the contracts
+    where both are meaningful (at least a day to expiry, Schwab delta between 0.1 and 0.9 in size, Schwab's value
+    present). Schwab prices with its own rate, dividend and clock, so a few percent apart is normal; a ratio far from
+    1 means a unit or convention differs. Returns n (contracts compared), vega_ratio and theta_ratio (median of ours /
+    Schwab's) and delta_diff (median of ours - Schwab's), each None without data."""
+    m = x[(x.t >= 1 / 365) & x.delta.abs().between(0.1, 0.9)]
+    def ratio(a, b):
+        ok = m[b].notna() & (m[b].abs() > 1e-9)
+        return round(float((m.loc[ok, a] / m.loc[ok, b]).median()), 3) if ok.any() else None
+    d = (m.bs_delta - m.delta).dropna()
+    return dict(n=int(len(m)), vega_ratio=ratio("bs_vega", "vega_schwab"), theta_ratio=ratio("bs_theta", "theta_schwab"),
+                delta_diff=round(float(d.median()), 4) if len(d) else None)
+
+
 def strike_table(c: pd.DataFrame, spot: float, asof: datetime) -> pd.DataFrame:
     """Per strike of the nearest live expiry, indexed by strike (same convention as zero_dte: dealers long calls,
     short puts):
       call_gex, put_gex     dollars of dealer gamma per 1% move (put_gex <= 0)
+      dex                   dealer delta, dollars of the underlying
       vanna                 dollars of dealer delta gained per +1 point of implied volatility
       charm                 dollars of dealer delta gained per hour of time passing
+      vega                  dollars the dealers' options gain per +1 point of implied volatility
+      theta                 dollars the dealers' options gain per hour of time passing
       call_oi, put_oi       open interest (the previous close's figure)
       call_volume, put_volume   contracts traded so far today, including strikes with no open interest
-    Greeks are Black-Scholes at `spot` with zero rates, from each contract's implied volatility."""
-    cols = ["call_gex", "put_gex", "vanna", "charm", "call_oi", "put_oi", "call_volume", "put_volume"]
+    Greeks are Black-Scholes at `spot` with zero rates, from each contract's implied volatility (exposures())."""
+    cols = ["call_gex", "put_gex", "dex", "vanna", "charm", "vega", "theta", "call_oi", "put_oi", "call_volume", "put_volume"]
     exp = nearest_expiry(c, asof)
     if exp is None:
         return pd.DataFrame(columns=cols, dtype=float)
@@ -338,19 +432,35 @@ def strike_table(c: pd.DataFrame, spot: float, asof: datetime) -> pd.DataFrame:
     call = (c.put_call == "CALL").to_numpy()
     out = pd.DataFrame(dict(call_oi=c[call].groupby("strike").open_interest.sum(), put_oi=c[~call].groupby("strike").open_interest.sum(),
                             call_volume=c[call].groupby("strike").volume.sum(), put_volume=c[~call].groupby("strike").volume.sum()))
-    g = c[(c.open_interest > 0) & c.iv.notna()].reset_index(drop=True)
-    if len(g):
-        t = years_left(g.expiry, asof)
-        k, sig = g.strike.to_numpy(), g.iv.to_numpy() / 100.0
-        sd = sig * np.sqrt(t)
-        d1 = (np.log(spot / k) + 0.5 * sd ** 2) / sd
-        d2 = d1 - sd
-        phi = np.exp(-0.5 * d1 ** 2) / math.sqrt(2 * math.pi)
-        sign = np.where(g.put_call.to_numpy() == "CALL", 1.0, -1.0)
-        pos = sign * g.open_interest.to_numpy() * g.multiplier.to_numpy()
-        gx = pos * phi / (spot * sd) * spot ** 2 * 0.01
-        f = pd.DataFrame(dict(strike=k, call_gex=np.where(sign > 0, gx, 0.0), put_gex=np.where(sign < 0, gx, 0.0),
-                              vanna=pos * (-phi * d2 / sig) * 0.01 * spot,
-                              charm=pos * (phi * d2 / (2 * t)) * (60.0 / YEAR_MIN) * spot)).groupby("strike").sum()
-        out = out.join(f, how="outer")
+    x = exposures(c, spot, asof)
+    if len(x):
+        is_call = x.put_call == "CALL"
+        f = x.assign(call_gex=x.gex.where(is_call, 0.0), put_gex=x.gex.where(~is_call, 0.0))
+        out = out.join(f.groupby("strike")[["call_gex", "put_gex", "dex", "vanna", "charm", "vega", "theta"]].sum(), how="outer")
     return out.reindex(columns=cols).fillna(0.0).sort_index()
+
+
+def term_greeks(c: pd.DataFrame, spot: float, asof: datetime) -> dict:
+    """The dealer exposures of every expiry in `c` (the slower multi-expiry fetch of the live map):
+      strikes   per strike, all expiries added up: GREEKS columns plus call_oi, put_oi
+      expiries  per expiry: GREEKS columns, oi (contracts), dte (calendar days) and atm_iv (the implied volatility of
+                the strike nearest `spot`, calls and puts averaged, percent)
+      totals    each of GREEKS over everything, plus contracts and expiries
+      check     greek_check() against Schwab's own greeks"""
+    x = exposures(c, spot, asof)
+    g = list(GREEKS)
+    if x.empty:
+        return dict(strikes=pd.DataFrame(columns=g + ["call_oi", "put_oi"]), expiries=pd.DataFrame(columns=g + ["oi", "dte", "atm_iv"]),
+                    totals=dict({k: 0.0 for k in g}, contracts=0, expiries=0), check=greek_check(x))
+    strikes = x.groupby("strike")[g].sum()
+    strikes["call_oi"] = x[x.put_call == "CALL"].groupby("strike").open_interest.sum()
+    strikes["put_oi"] = x[x.put_call == "PUT"].groupby("strike").open_interest.sum()
+    exps = x.groupby("expiry")[g].sum()
+    exps["oi"] = x.groupby("expiry").open_interest.sum()
+    exps["dte"] = [(pd.Timestamp(e).date() - asof.date()).days for e in exps.index]
+    atm = x.assign(gap=(x.strike - spot).abs())
+    atm = atm[atm.gap == atm.groupby("expiry").gap.transform("min")]
+    exps["atm_iv"] = atm.groupby("expiry").iv.mean()
+    totals = {k: float(x[k].sum()) for k in g}
+    totals.update(contracts=int(len(x)), expiries=int(x.expiry.nunique()))
+    return dict(strikes=strikes.fillna(0.0).sort_index(), expiries=exps.sort_index(), totals=totals, check=greek_check(x))

@@ -45,6 +45,17 @@ Each cycle:
      gamma / vanna / charm per strike, and what changed against the previous snapshot, five minutes ago and the start
   4. one row per symbol is appended to data/schwab/gex/gex_live.csv
 
+Greeks of every expiry (--greeks-every, default every 60 seconds; 0 turns it off): on its own, slower interval and in
+its own thread, the index chain of every expiry up to --greeks-days ahead (default 14, today's included) is fetched,
+--greeks-strikes strikes around the price (default 160), one request per GREEKS_CHUNK expiry days (3 requests for 14
+days). Gamma, delta, vanna, charm, vega and theta exposure are computed locally (quant.live.gex.term_greeks: Black-Scholes
+from each contract's implied volatility, at the price of the last map snapshot) and shown in the page's "All expiries"
+section: per strike, per expiry and their totals through the session. The page also says how these greeks compare with
+the ones Schwab sends in the same chain (vega, theta and delta). One row per fetch goes to data/schwab/gex/gex_greeks.csv
+and the contracts are saved every GREEKS_SAVE_EVERY seconds under <SYMBOL>_TERM/live/<date>/. The fetch's requests come
+out of the --rate budget (3 a minute at the defaults), so the 0DTE snapshot is that much slower (about 3%). Delta, vega
+and theta of today's expiry are on the page at every snapshot, next to vanna and charm, at no extra request.
+
 The basis (future - index) is fixed when the run starts: outside cash hours it is taken at the last cash close (the
 future's 15:59 bar minus the chain's index price, which is that close); inside cash hours from the two live prices at
 the start. Start it before the open when possible. SPY has no basis: its strikes are moved onto /ES by the price ratio
@@ -86,7 +97,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "bots"))
 
 import gex_snapshot as snap  # noqa: E402
-from quant.live.gex import cash_open, check_basis, futures_levels, strike_table, zero_dte  # noqa: E402
+from quant.live.gex import cash_open, check_basis, contracts, futures_levels, spot_of, strike_table, term_greeks, zero_dte  # noqa: E402
 from quant.live.gex_map import Session, page_name, write, write_frame  # noqa: E402
 from quant.live.schwab_feed import LivePrice, ReadOnlyClient, history_bars, make_client, run_price_stream  # noqa: E402
 
@@ -112,6 +123,14 @@ OI_LOOKBACK = 5      # days of saved snapshots searched for an earlier open inte
 NEXT_OI_EXPIRIES = 3  # upcoming expiries whose open interest is kept each day, so a weekend, holiday or skipped day is covered
 OI_PUBLISHED = "about 06:30 New York"   # when OPRA publishes the day's open interest (Databento, ThetaData docs)
 PRINT_EVERY = 15     # seconds between status lines in the terminal (--verbose prints every cycle)
+# The slower greeks fetch (--greeks-every): every expiry of the index up to GREEKS_DAYS calendar days ahead, today's
+# included, GREEKS_STRIKES strikes around the price (Schwab counts both sides together), GREEKS_CHUNK expiry days per
+# request (calls and puts in one), so 14 days cost 3 requests. Its requests come out of the same --rate budget.
+GREEKS_EVERY = 60.0
+GREEKS_DAYS = 14
+GREEKS_STRIKES = 160
+GREEKS_CHUNK = 7
+GREEKS_SAVE_EVERY = 300.0   # seconds between saved multi-expiry snapshots (<SYMBOL>_TERM/live/<date>/)
 
 
 def last_price(client: ReadOnlyClient, future: str, now: datetime) -> tuple[float, datetime] | None:
@@ -375,6 +394,7 @@ def cycle(client: ReadOnlyClient, ses: Session, symbol: str, now: datetime, stat
         fetch_s = time.monotonic() - t0
     if spot is None:
         spot = (state["fut"] - state["basis"]) / state["ratio"]
+    state["spot"] = spot
     c, note = prior_oi(client, symbol, now, state, out, c)
     z = zero_dte(c, spot, now, symbol)
     data = ses.add(now, z, strike_table(c, spot, now), state["fut"], state["basis"], state["note"], index_quote, fetch_s,
@@ -390,6 +410,72 @@ def cycle(client: ReadOnlyClient, ses: Session, symbol: str, now: datetime, stat
                call_volume=m["callVol"], put_volume=m["putVol"], fetch_s=m["fetchS"])
     append_row(out / "gex_live.csv", row)
     return data
+
+
+def greek_requests(days: int, chunk: int = GREEKS_CHUNK) -> int:
+    """Requests one multi-expiry greeks fetch costs (one per chunk of expiry days; a missing side costs one more)."""
+    return -(-(int(days) + 1) // chunk)
+
+
+def fetch_term(client: ReadOnlyClient, symbol: str, now: datetime, days: int = GREEKS_DAYS, strikes: int = GREEKS_STRIKES,
+               chunk: int = GREEKS_CHUNK) -> tuple[pd.DataFrame, float | None]:
+    """Every expiry of `symbol` from today to `days` ahead, `strikes` strikes around the price, calls and puts in one
+    request per `chunk` expiry days (one more request for a side Schwab leaves out of the combined answer). AM-settled
+    contracts are kept (the monthly SPX series holds a large part of the open interest); exposures() drops them on
+    their expiry day. Returns the contract rows and the underlying price of the first answer."""
+    from schwab.client import Client
+    T = Client.Options.ContractType
+    parts, spot, a, end = [], None, now.date(), now.date() + timedelta(days=int(days))
+    while a <= end:
+        b = min(a + timedelta(days=chunk - 1), end)
+
+        def ask(ct):
+            r = client.get_option_chain(symbol, contract_type=ct, include_underlying_quote=True, strike_count=strikes,
+                                        from_date=a, to_date=b)
+            r.raise_for_status()
+            chain = r.json()
+            del r
+            return contracts(chain), spot_of(chain)
+        c, px = ask(T.ALL)
+        spot = spot or px
+        if len(c) and c.put_call.nunique() < 2:   # one side missing from the combined answer: ask for it alone
+            other = T.PUT if (c.put_call == "CALL").all() else T.CALL
+            c2, _ = ask(other)
+            c = pd.concat([c, c2], ignore_index=True)
+        if len(c):
+            parts.append(c)
+        a = b + timedelta(days=1)
+    if not parts:
+        raise ValueError(f"empty {symbol} chain for the next {days} days")
+    return pd.concat(parts, ignore_index=True), spot
+
+
+def term_row(symbol: str, now: datetime, spot: float, g: dict, z: dict | None = None) -> dict:
+    """One line of gex_greeks.csv: the multi-expiry totals and the check against Schwab's greeks."""
+    t, k = g["totals"], g["check"]
+    return dict(asof=now.isoformat(timespec="seconds"), symbol=symbol, spot_used=round(spot, 2), contracts=t["contracts"],
+                expiries=t["expiries"], **{f"net_{n}": round(t[n]) for n in ("gex", "dex", "vanna", "charm", "vega", "theta")},
+                check_n=k["n"], vega_vs_schwab=k["vega_ratio"], theta_vs_schwab=k["theta_ratio"], delta_minus_schwab=k["delta_diff"])
+
+
+def greeks_cycle(client: ReadOnlyClient, ses: Session, symbol: str, now: datetime, state: dict, out: Path, a,
+                 fetched: tuple | None = None) -> dict:
+    """One multi-expiry greeks fetch (fetch_term), computed at the price the last map snapshot used (or the chain's
+    own index price before the first one) and handed to the map (Session.set_term). One line goes to gex_greeks.csv;
+    the rows are saved every GREEKS_SAVE_EVERY seconds. Returns the totals and the check."""
+    c, quote = fetched or fetch_term(client, symbol, now, a.greeks_days, a.greeks_strikes)
+    spot = state.get("spot") or quote
+    if not spot:
+        raise ValueError("no price to compute the greeks at")
+    g = term_greeks(c, spot, now)
+    ses.set_term(now, g, spot, int(a.greeks_days), float(a.greeks_every))
+    if now.timestamp() - state.get("term_saved", 0.0) >= GREEKS_SAVE_EVERY:
+        d = out / (snap.folder(symbol) + "_TERM") / "live" / f"{now:%Y-%m-%d}"
+        d.mkdir(parents=True, exist_ok=True)
+        c.assign(spot=spot, asof=now.isoformat(timespec="seconds")).to_parquet(d / f"{now:%Y-%m-%d_%H%M%S}.parquet")
+        state["term_saved"] = now.timestamp()
+    append_row(out / "gex_greeks.csv", term_row(symbol, now, spot, g))
+    return g
 
 
 def append_row(path: Path, row: dict) -> None:
@@ -631,6 +717,12 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
     if live is not None:
         threading.Thread(target=run_price_stream, args=(client, future, live, halt), daemon=True).start()
     runs = {sym: (Session(SOURCES[sym], 1.0, index=sym.strip("$")), {}) for sym in symbols}
+    for k, v in (("greeks_every", 0.0), ("greeks_days", GREEKS_DAYS), ("greeks_strikes", GREEKS_STRIKES)):
+        if not hasattr(a, k):   # arguments built by hand (tests): the greeks fetch is off unless asked for
+            setattr(a, k, v)
+    greek_sym = index_symbol(runs) if a.greeks_every > 0 else None   # the multi-expiry greeks: index chains only
+    greeks_rate = greek_requests(a.greeks_days) * 60.0 / a.greeks_every if greek_sym else 0.0
+    gk = dict(job=None, at=-1e9)
 
     def say(text: str) -> None:
         print(tag + text, flush=True)
@@ -644,7 +736,9 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
 
     def pace(brake: float, streamed: bool) -> float:   # the stream, or the index price, saves the price request of a snapshot
         free = streamed or from_index()
-        rate = a.rate / ctl["peers"] - (60.0 / BASIS_EVERY if from_index() and not streamed else 0.0)
+        rate = (a.rate / ctl["peers"] - (60.0 / BASIS_EVERY if from_index() and not streamed else 0.0)
+                - greeks_rate)   # the slower greeks fetch is paid for out of the same budget
+
         return min(60.0, brake * interval(requests_per_cycle(states()) - (1 if free else 0), rate, a.every))
 
     every = pace(1.0, False)
@@ -654,11 +748,14 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
     shared = (f" (Schwab's limit shared by {ctl['peers']} map runs)" if ctl["peers"] > 1 else "")
     say(f"{future} map: {page}\n{tag}A snapshot every {every:.1f} seconds{shared}"
         + (f", {interval(len(symbols), a.rate, a.every):.2f} once the {future} price stream is connected" if live else "")
+        + (f"; greeks of every {greek_sym} expiry to {a.greeks_days} days ahead every {a.greeks_every:.0f} seconds "
+           f"({greek_requests(a.greeks_days)} requests each)" if greek_sym else "")
         + ". Open the page once, it updates in place. Ctrl-C stops.\n")
     opened, printed, brake, done_at, streaming, stream_err, n_done, by_index = False, 0.0, 1.0, None, None, None, 0, False
     pending: list = []
     next_at = quiet_from = peers_at = time.monotonic()
-    with ThreadPoolExecutor(MAX_FLIGHT) as outer, ThreadPoolExecutor(MAX_FLIGHT * (len(symbols) + 1)) as inner:
+    with ThreadPoolExecutor(MAX_FLIGHT) as outer, ThreadPoolExecutor(MAX_FLIGHT * (len(symbols) + 1)) as inner, \
+            ThreadPoolExecutor(1) as slow:
         while not halt.is_set():
             now = datetime.now(NY)
             if (now.hour, now.minute) >= (hh, mm):
@@ -731,6 +828,32 @@ def run(a, client: ReadOnlyClient, future: str, symbols: list[str], halt: thread
                 if open_page is not None and not opened and lines:
                     webbrowser.open(open_page.as_uri())
                     opened = True
+            if greek_sym:   # the slower greeks fetch: in its own thread, never more than one at a time
+                job = gk["job"]
+                if job is not None and job.done():
+                    gk["job"] = None
+                    try:
+                        c, quote = job.result()
+                        ses, st = runs[greek_sym]
+                        g = greeks_cycle(client, ses, greek_sym, datetime.now(NY), st, snap.OUT, a, (c, quote))
+                        t, k = g["totals"], g["check"]
+                        if a.verbose or not gk.get("said"):
+                            say(f"{datetime.now(NY):%H:%M:%S}  greeks of {t['expiries']} {greek_sym} expiries, "
+                                f"{t['contracts']} contracts: net delta {t['dex'] / 1e9:+.2f}bn, vega {t['vega'] / 1e6:+.1f}M per vol point, "
+                                f"charm {t['charm'] / 1e6:+.1f}M per hour. Against Schwab's own greeks ({k['n']} contracts): "
+                                f"vega x{k['vega_ratio']}, theta x{k['theta_ratio']}, delta {k['delta_diff']:+}" if k["delta_diff"] is not None
+                                else f"{datetime.now(NY):%H:%M:%S}  greeks of {t['expiries']} {greek_sym} expiries, {t['contracts']} contracts "
+                                     f"with open interest")
+                            gk["said"] = True
+                    except Exception as exc:
+                        say(f"{datetime.now(NY):%H:%M:%S}  greeks fetch failed: {repr(exc)[:200]}")
+                        if "429" in repr(exc):
+                            brake = min(brake * 1.5, 20.0)
+                            quiet_from = time.monotonic()
+                if (gk["job"] is None and time.monotonic() - gk["at"] >= a.greeks_every and token_fresh(client)
+                        and all("basis" in st for st in states())):
+                    gk["at"] = time.monotonic()
+                    gk["job"] = slow.submit(fetch_term, client, greek_sym, datetime.now(NY), a.greeks_days, a.greeks_strikes)
             on = bool(live and live.get() is not None)
             if live is not None and (on != streaming or (not on and live.error != stream_err)):
                 stream_err = live.error
@@ -783,6 +906,12 @@ def main() -> None:
     ap.add_argument("--price-every-snapshot", action="store_true",
                     help="ask for the future's price at every snapshot also in cash hours (default then: every 10 seconds, "
                          "with the live index price from the chain in between)")
+    ap.add_argument("--greeks-every", type=float, default=GREEKS_EVERY,
+                    help=f"seconds between fetches of every index expiry for the greeks section (default {GREEKS_EVERY:.0f}; 0 = off)")
+    ap.add_argument("--greeks-days", type=int, default=GREEKS_DAYS,
+                    help=f"calendar days of expiries in that fetch, today's included (default {GREEKS_DAYS})")
+    ap.add_argument("--greeks-strikes", type=int, default=GREEKS_STRIKES,
+                    help=f"strikes around the price in that fetch, both sides together (default {GREEKS_STRIKES})")
     ap.add_argument("--until", default="16:15", help="New York time to stop at (HH:MM)")
     ap.add_argument("--open", action="store_true", help="open the page in the browser after the first snapshot")
     ap.add_argument("--verbose", action="store_true", help="print every cycle (default: a status line every 15 seconds)")

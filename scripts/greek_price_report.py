@@ -188,13 +188,13 @@ TEMPLATE = r"""<!DOCTYPE html>
 <style>
 .viz-root{color-scheme:light;--surface-1:#fff;--surface-2:#f6f6f6;--text-primary:#191919;--text-secondary:#666;--grid:#e6e6e6;
  --pos:#257de0;--neg:#ec4647;--pos-tint:rgba(37,125,224,.10);--neg-tint:rgba(236,70,71,.10);--price:#191919;
- --k-amplify:#ee7fac;--k-damp:#00b894;--k-fight:#f2a600;--k-other:#bdbdbd;--vflip:#6a4ce2;--gflip:#191919;--banner:#fff6e0;--synth:#fde3e3}
+ --k-amplify:#3d3d3d;--k-damp:#c4c4c4;--k-fight:#878787;--k-other:#e6e6e6;--g-gamma:#f47230;--g-vanna:#00b894;--g-charm:#f2a600;--g-vega:#ee7fac;--g-delta:#008a17;--g-theta:#6a4ce2;--g-gamma_0dte:#7a7a7a;--vflip:#6a4ce2;--gflip:#191919;--banner:#fff6e0;--synth:#fde3e3}
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#222;
  --text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333;--pos:#338ced;--neg:#eb6263;--pos-tint:rgba(51,140,237,.16);--neg-tint:rgba(235,98,99,.16);
- --price:#efefef;--k-amplify:#e24d8b;--k-damp:#00a888;--k-fight:#d28e05;--k-other:#555;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}}
+ --price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;--k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}}
 :root[data-theme="dark"] .viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#222;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333;
- --pos:#338ced;--neg:#eb6263;--pos-tint:rgba(51,140,237,.16);--neg-tint:rgba(235,98,99,.16);--price:#efefef;--k-amplify:#e24d8b;--k-damp:#00a888;
- --k-fight:#d28e05;--k-other:#555;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}
+ --pos:#338ced;--neg:#eb6263;--pos-tint:rgba(51,140,237,.16);--neg-tint:rgba(235,98,99,.16);--price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;
+ --k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}
 body{margin:0}
 .viz-root{background:var(--surface-1);color:var(--text-primary);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px 24px 48px;min-height:100vh;box-sizing:border-box}
 h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:32px 0 6px}p{max-width:900px}
@@ -206,6 +206,12 @@ h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:32px 0 6px}p{max-width
 .seg button[aria-pressed=true]{background:var(--surface-2);color:var(--text-primary);font-weight:600}
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary)}
 .legend span{display:inline-flex;align-items:center;gap:5px}
+.lab{font-size:12px;color:var(--text-secondary)}.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chips button{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--grid);border-radius:14px;background:none;color:var(--text-secondary);cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.chips button[aria-pressed=true]{background:var(--surface-2);color:var(--text-primary);border-color:var(--text-secondary)}
+.chips i{display:inline-block;width:14px;border-top:3px solid}
+select{font:inherit;font-size:12px;padding:3px 6px;border:1px solid var(--grid);border-radius:6px;background:var(--surface-1);color:var(--text-primary)}
+.note{font-size:12px;color:var(--text-secondary);margin:2px 0 8px}
 .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 .sw.pos{background:var(--pos)}.sw.neg{background:var(--neg)}.sw.k-amplify{background:var(--k-amplify)}.sw.k-damp{background:var(--k-damp)}
 .sw.k-fight{background:var(--k-fight)}.sw.k-one,.sw.k-none,.sw.k-other{background:var(--k-other)}
@@ -234,12 +240,17 @@ button.dl{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--gr
 <div class="controls">
  <div class="seg" role="group" aria-label="Greek panels show"><button data-mode="level" aria-pressed="true">Level</button><button data-mode="change" aria-pressed="false">Change over %%CHG%% min</button></div>
  <div class="legend">
-  <span><i class="ln px"></i>ES</span><span><i class="sw pos"></i>positive (price panel: net gamma +)</span><span><i class="sw neg"></i>negative</span>
+  <span><i class="ln px"></i>ES</span><span><i class="sw pos"></i><span id="shpos">net gamma +</span></span><span><i class="sw neg"></i><span id="shneg">net gamma −</span></span>
   <span><i class="ln dash"></i>Gamma flip</span><span><i class="ln vf"></i>Vanna flip</span>
   <span><i class="sw k-damp"></i>Grid: both lean (damp)</span><span><i class="sw k-amplify"></i>both push (amplify)</span><span><i class="sw k-fight"></i>fight (chop)</span>
  </div>
  <button class="dl" id="dl">Download minute data (CSV)</button>
 </div>
+<div class="controls">
+ <span class="lab">On the price chart:</span><div class="chips" id="chips" role="group" aria-label="Greeks drawn on the price chart"></div>
+ <label class="lab">Shade by <select id="shade"></select></label>
+</div>
+<p class="note">Each greek line on the price chart is stretched to the chart's height so its shape and timing can be compared with ES. Its own scale is not shown: read values in the tooltip or the panels below. A thin tick on the right edge marks where each line's zero sits.</p>
 <div id="chart"><div class="tip" id="tip"></div></div>
 
 <h2>What ES did in each regime</h2>
@@ -267,12 +278,20 @@ button.dl{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--gr
 (()=>{
 const D=JSON.parse(document.getElementById('d').textContent);
 const N=D.t.length, el=document.getElementById('chart'), tip=document.getElementById('tip');
-let mode='level';
+let mode='level',shadeKey=(D.greeks.find(g=>g.key==='gamma')||D.greeks[0]||{}).key;
+const on=new Set(D.greeks.map(g=>g.key).filter(k=>k==='gamma'||k==='vanna'));
+const chips=document.getElementById('chips'),sel=document.getElementById('shade');
+for(const G of D.greeks){const b=document.createElement('button');b.setAttribute('aria-pressed',on.has(G.key));const k=document.createElement('i');
+ k.style.borderTopColor=`var(--g-${G.key})`;b.append(k,document.createTextNode(G.label.replace('Net ','')));
+ b.addEventListener('click',()=>{on.has(G.key)?on.delete(G.key):on.add(G.key);b.setAttribute('aria-pressed',on.has(G.key));draw()});chips.appendChild(b);
+ const o=document.createElement('option');o.value=G.key;o.textContent=G.label;if(G.key===shadeKey)o.selected=true;sel.appendChild(o)}
+sel.addEventListener('change',()=>{shadeKey=sel.value;draw()});
 const css=n=>getComputedStyle(document.querySelector('.viz-root')).getPropertyValue(n).trim();
 const money=v=>{if(v==null)return'–';const a=Math.abs(v),s=v<0?'-':'';for(const[d,u]of[[1e12,'T'],[1e9,'B'],[1e6,'M'],[1e3,'K']])if(a>=d)return s+'$'+(a/d).toFixed(2)+u;return s+'$'+a.toFixed(0)};
 const NS='http://www.w3.org/2000/svg';
 const mk=(tag,at,parent)=>{const e=document.createElementNS(NS,tag);for(const k in at)e.setAttribute(k,at[k]);if(parent)parent.appendChild(e);return e};
 const txt=(s,at,parent)=>{const e=mk('text',at,parent);e.textContent=s;return e};
+const lastOf=a=>{for(let i=N-1;i>=0;i--)if(a[i]!=null)return[i,a[i]];return null};
 function path(vals,x,y){let d='',on=false;for(let i=0;i<N;i++){const v=vals[i];const brk=i>0&&D.day[i]!==D.day[i-1];
  if(v==null||brk){on=false;if(v==null)continue}d+=(on?'L':'M')+x(i).toFixed(1)+' '+y(v).toFixed(1);on=true}return d}
 function area(vals,x,y,y0,sign){let d='',run=[];const flush=()=>{if(run.length){d+='M'+x(run[0][0]).toFixed(1)+' '+y0;
@@ -281,26 +300,36 @@ function area(vals,x,y,y0,sign){let d='',run=[];const flush=()=>{if(run.length){
 let geo=null;
 function draw(){
  el.querySelectorAll('svg').forEach(s=>s.remove());
- const W=Math.max(el.clientWidth,600),ml=64,mr=112,PH=250,BH=18,GH=78,gap=10;
+ const W=Math.max(el.clientWidth,600),ml=64,mr=150,PH=250,BH=18,GH=78,gap=10;
  const panels=D.greeks.length,H=24+PH+gap+BH+gap+panels*(GH+gap)+22;
  const svg=mk('svg',{viewBox:`0 0 ${W} ${H}`,height:H,role:'img','aria-label':'ES price with dealer greek panels'});el.prepend(svg);
  const x=i=>ml+(N<2?0:i*(W-ml-mr)/(N-1)),half=N<2?4:(W-ml-mr)/(N-1)/2;
  // price panel
  let top=24;const pv=[...D.hi,...D.lo].filter(v=>v!=null);let lo=Math.min(...pv),hi=Math.max(...pv);const pad=(hi-lo)*.08||2;lo-=pad;hi+=pad;
  const yp=v=>top+PH*(1-(v-lo)/(hi-lo));
- const gk=D.greeks.find(g=>g.key==='gamma')||D.greeks.find(g=>g.key==='gamma_0dte');
- if(gk){let s=0;for(let i=1;i<=N;i++){const sg=v=>v==null?0:Math.sign(v);if(i===N||sg(gk.level[i])!==sg(gk.level[s])||D.day[i]!==D.day[s]){const v=gk.level[s];
+ const gk=D.greeks.find(g=>g.key===shadeKey);
+ if(gk){const nm=gk.label.replace('Net ','net ')+(mode==='change'?' rising':'');document.getElementById('shpos').textContent=nm+(mode==='change'?'':' +');
+  document.getElementById('shneg').textContent=(mode==='change'?gk.label.replace('Net ','net ')+' falling':nm+' −')}
+ if(gk){const sv=gk[mode];let s=0;for(let i=1;i<=N;i++){const sg=v=>v==null?0:Math.sign(v);if(i===N||sg(sv[i])!==sg(sv[s])||D.day[i]!==D.day[s]){const v=sv[s];
   if(v!=null&&v!==0)mk('rect',{x:x(s)-half,y:top,width:x(i-1)-x(s)+2*half,height:PH,fill:v>0?css('--pos-tint'):css('--neg-tint')},svg);s=i}}}
  for(const f of [0,.25,.5,.75,1]){const v=lo+(hi-lo)*f;mk('line',{x1:ml,x2:W-mr,y1:yp(v),y2:yp(v),stroke:css('--grid')},svg);txt(v.toFixed(0),{x:ml-6,y:yp(v)+4,'text-anchor':'end'},svg)}
  const cid='c'+Math.random().toString(36).slice(2);const cp=mk('clipPath',{id:cid},mk('defs',{},svg));mk('rect',{x:ml-half,y:top,width:W-ml-mr+2*half,height:PH},cp);
  const g=mk('g',{'clip-path':`url(#${cid})`},svg);
  mk('path',{d:path(D.gflip,x,yp),fill:'none',stroke:css('--gflip'),'stroke-width':1.5,'stroke-dasharray':'6 4',opacity:.8},g);
  mk('path',{d:path(D.vflip,x,yp),fill:'none',stroke:css('--vflip'),'stroke-width':2,'stroke-dasharray':'1.5 3.5','stroke-linecap':'round'},g);
+ const ov=[];
+ for(const G of D.greeks){if(!on.has(G.key))continue;const vals=G[mode],fv=vals.filter(v=>v!=null);if(!fv.length)continue;
+  const a=Math.min(...fv),b=Math.max(...fv),sp=(b-a)||1,yo=v=>top+PH*(0.06+0.88*(1-(v-a)/sp));const col=css('--g-'+G.key);
+  mk('path',{d:path(vals,x,yo),fill:'none',stroke:col,'stroke-width':1.6,'stroke-linejoin':'round',opacity:.95},g);
+  if(a<0&&b>0)mk('line',{x1:W-mr,x2:W-mr+5,y1:yo(0),y2:yo(0),stroke:col,'stroke-width':2},svg);
+  const l=lastOf(vals);if(l)ov.push({n:G.label.replace('Net ',''),y:yo(l[1]),v:l[1],c:col})}
+ mk('path',{d:path(D.es,x,yp),fill:'none',stroke:css('--surface-1'),'stroke-width':4,'stroke-linejoin':'round'},g);
  mk('path',{d:path(D.es,x,yp),fill:'none',stroke:css('--price'),'stroke-width':2,'stroke-linejoin':'round'},g);
- const lastOf=a=>{for(let i=N-1;i>=0;i--)if(a[i]!=null)return[i,a[i]];return null};
- const ends=[['ES',D.es,'--price'],['Gamma flip',D.gflip,'--gflip'],['Vanna flip',D.vflip,'--vflip']].map(([n,a])=>{const l=lastOf(a);return l&&l[1]>=lo&&l[1]<=hi?{n,y:yp(l[1]),v:l[1]}:null}).filter(Boolean).sort((a,b)=>a.y-b.y);
+ const ends=[['ES',D.es,'--price'],['Gamma flip',D.gflip,'--gflip'],['Vanna flip',D.vflip,'--vflip']].map(([n,a])=>{const l=lastOf(a);return l&&l[1]>=lo&&l[1]<=hi?{n,y:yp(l[1]),v:l[1]}:null}).filter(Boolean).concat(ov.map(o=>({n:o.n,y:o.y,v:o.v,c:o.c,g:1}))).sort((a,b)=>a.y-b.y);
  for(let i=1;i<ends.length;i++)if(ends[i].y-ends[i-1].y<13)ends[i].y=ends[i-1].y+13;
- for(const e of ends)txt(`${e.n} ${e.n==='ES'?e.v.toFixed(2):e.v.toFixed(0)}`,{x:W-mr+6,y:e.y+4,class:e.n==='ES'?'pl':''},svg);
+ for(let i=ends.length-1;i>0;i--)if(ends[i].y>top+PH+6){ends[i].y=top+PH+6;for(let j=i;j>0;j--)if(ends[j].y-ends[j-1].y<13)ends[j-1].y=ends[j].y-13}
+ for(const e of ends){if(e.g){mk('line',{x1:W-mr+8,x2:W-mr+18,y1:e.y,y2:e.y,stroke:e.c,'stroke-width':3},svg);txt(`${e.n} ${money(e.v)}`,{x:W-mr+22,y:e.y+4},svg)}
+  else txt(`${e.n} ${e.n==='ES'?e.v.toFixed(2):e.v.toFixed(0)}`,{x:W-mr+8,y:e.y+4,class:e.n==='ES'?'pl':''},svg)}
  txt('ES (future), per minute',{x:ml,y:16,class:'pl'},svg);
  // day separators
  for(let i=1;i<N;i++)if(D.day[i]!==D.day[i-1]){mk('line',{x1:x(i)-half,x2:x(i)-half,y1:top,y2:H-22,stroke:css('--text-secondary'),'stroke-dasharray':'2 3'},svg)}
@@ -317,7 +346,7 @@ function draw(){
   mk('path',{d:area(vals,x,y,y0,1),fill:css('--pos'),opacity:.75},svg);mk('path',{d:area(vals,x,y,y0,-1),fill:css('--neg'),opacity:.75},svg);
   mk('line',{x1:ml,x2:W-mr,y1:y0,y2:y0,stroke:css('--text-secondary'),'stroke-width':1},svg);
   txt(money(b),{x:ml-6,y:top+9,'text-anchor':'end'},svg);txt(money(a),{x:ml-6,y:top+GH,'text-anchor':'end'},svg);
-  txt(G.label+(mode==='change'?` · change over %%CHG%% min`:''),{x:ml+4,y:top+11,class:'pl'},svg);txt(G.unit,{x:W-mr+6,y:top+24},svg);
+  mk('line',{x1:ml+4,x2:ml+16,y1:top+7,y2:top+7,stroke:css('--g-'+G.key),'stroke-width':3},svg);txt(G.label+(mode==='change'?` · change over %%CHG%% min`:''),{x:ml+20,y:top+11,class:'pl'},svg);txt(G.unit,{x:W-mr+6,y:top+24},svg);
   const l=lastOf(vals);if(l)txt(money(l[1]),{x:W-mr+6,y:top+11,class:'pl'},svg);
   gp.push(top);top+=GH+gap}
  // time axis
@@ -342,7 +371,7 @@ function show(i,px,py){
  row('Vanna flip',D.vflip[i]==null?'–':D.vflip[i].toFixed(2),css('--vflip'),'dotted');
  if(D.iv[i]!=null)row('ATM IV',D.iv[i].toFixed(2)+'%');
  row('Grid cell',D.cell[i]?(D.cell[i]+(D.weak[i]?' (lean)':'')):'–');
- for(const G of D.greeks){const v=G[mode][i];row(G.label+(mode==='change'?' Δ':''),money(v),v==null?null:(v>=0?css('--pos'):css('--neg')))}
+ for(const G of D.greeks){const v=G[mode][i];row(G.label+(mode==='change'?' Δ':''),(v!=null&&v>0?'+':'')+money(v),css('--g-'+G.key))}
  tip.style.display='block';const w=tip.offsetWidth;tip.style.left=Math.min(px+14,el.clientWidth-w-4)+'px';tip.style.top=Math.max(py-40,0)+'px';
 }
 document.querySelectorAll('.seg button').forEach(b=>b.addEventListener('click',()=>{mode=b.dataset.mode;

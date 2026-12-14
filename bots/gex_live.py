@@ -58,8 +58,10 @@ and theta of today's expiry are on the page at every snapshot, next to vanna and
 
 Gamma x vanna grid (quant.live.greek_matrix), from the same fetch: price falling / rising x implied vol rising /
 falling, the dealers' gamma and vanna hedge in each cell from the signs of their net all-expiries gamma and vanna, and
-the cell the market is in now from the change of the future's price and of the ATM implied vol (nearest expiry at least
-a day out) over --matrix-minutes (default 15). Next to it: gamma x time (charm), gamma x expected move and the passive
+the one cell the market is in now from the future's price and the ATM implied vol (nearest expiry at least a day out)
+against their values at the 09:30 cash open, with a dead band (0.15%, 0.3 vol points) and a 3-minute hold before a side
+changes; the gamma and vanna flips of all expiries as levels. --matrix-minutes (default 15) is the window of the dollar
+size of the hedges. Next to it: gamma x time (charm), gamma x expected move and the passive
 (charm + vanna) flow, each with one line on what it means for price action.
 
 The basis (future - index) is fixed when the run starts: outside cash hours it is taken at the last cash close (the

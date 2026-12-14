@@ -3,8 +3,10 @@ right now, and what that means for price action.
 
 gamma_vanna() is the 2x2 grid "price falling / rising" x "implied vol rising / falling": in each cell, which way the
 dealers' gamma hedge and vanna hedge trade, whether they agree, and a one-line read on price. The cell flows come from
-the signs of the dealers' actual net gamma and net vanna (not from a fixed picture), and the current cell from the
-change of the future's price and of the at-the-money implied volatility over a lookback window.
+the signs of the dealers' actual net gamma and net vanna (not from a fixed picture). The current cell comes from
+CellTracker, read like a gamma flip: price and at-the-money implied vol against their values at the cash open, with a
+dead band and a minimum hold, so it changes a few times a day rather than every minute. flips() in quant.live.gex
+gives the levels the signs turn on (all-expiries gamma flip and vanna flip).
 
 combos() adds the other combinations the map shows, each with one sentence on its impact on price action:
   gamma x time      charm hedge flow per hour and to the close, read with the gamma regime
@@ -25,10 +27,16 @@ from __future__ import annotations
 import math
 from datetime import datetime, time
 
-LOOKBACK_MIN = 15.0   # minutes over which price and implied vol direction are measured
-PX_FLAT = 0.05        # a price change smaller than this (percent) counts as flat
-IV_FLAT = 0.10        # an implied-vol change smaller than this (vol points) counts as flat
+LOOKBACK_MIN = 15.0   # minutes over which the dollar size of the hedging flows is measured
+PX_FLAT = 0.05        # a price change smaller than this (percent) counts as flat (flow sizes)
+IV_FLAT = 0.10        # an implied-vol change smaller than this (vol points) counts as flat (flow sizes)
 CLOSE = time(16, 0)
+OPEN = time(9, 30)
+# The current cell (CellTracker): price and ATM implied vol against the session anchor (their values at the 09:30
+# cash open; before it, at the start of the run), with a dead band and a minimum hold before a side changes.
+PX_BAND = 0.15        # percent of price beyond the anchor, on the new side, before the column may change (~10 ES points)
+IV_BAND = 0.30        # vol points beyond the anchor, on the new side, before the row may change
+DWELL_S = 180.0       # seconds the new side must hold beyond the band before the cell changes
 
 
 def _sgn(x: float | None) -> int:
@@ -147,7 +155,7 @@ def combos(gamma: float, vanna: float, charm: float, spot: float, flip: float | 
            iv_trend_per_hour: float | None, now: datetime) -> list[dict]:
     """The other greek combinations, each as dict(name, value, small, impact). `charm` in $ of dealer delta per hour,
     `flip` the gamma flip on the index, `iv_today` the at-the-money implied vol of today's expiry (percent) and
-    `iv_trend_per_hour` the vol points per hour the ATM vol moved over the lookback."""
+    `iv_trend_per_hour` the vol points per hour the ATM vol moved since its anchor (None before 15 minutes)."""
     out: list[dict] = []
     long_g = gamma >= 0
     hrs = hours_to_close(now)
@@ -185,3 +193,121 @@ def combos(gamma: float, vanna: float, charm: float, spot: float, flip: float | 
         out.append(dict(name="Passive flow (charm + vanna)", value=f"{_money(tot)} per hour",
                         small=f"ATM vol trend {iv_trend_per_hour:+.2f} pts per hour", impact=impact))
     return out
+
+
+class CellTracker:
+    """Picks the grid's current cell the way a gamma flip is read: a side changes only when the market has moved
+    through a level by a margin and stayed there, so the cell changes rarely and means something.
+
+    Column (price falling / rising): the future's price against the price at the 09:30 cash open (before the open, at
+    the start of the run): "falling" below it. Row (implied vol rising / falling): the ATM implied vol against its
+    value at the same moment. A side changes only when the reading has been beyond the anchor on the other side by more
+    than its band (PX_BAND, IV_BAND) for DWELL_S seconds. The first pick takes the side the reading is on (or rising /
+    falling vol for an exact tie) and is marked weak (a lean) until the reading is beyond the band once; while it is a
+    lean, the side follows the reading's sign, still only after the hold. The implied vol anchor
+    is kept per source (today's expiry, or an expiry from the all-expiries fetch), so a change of source starts that
+    side over instead of comparing two different expiries."""
+
+    def __init__(self, px_band: float = PX_BAND, iv_band: float = IV_BAND, dwell_s: float = DWELL_S):
+        self.px_band, self.iv_band, self.dwell_s = px_band, iv_band, dwell_s
+        self.day = None
+        self.anchor_px = self.anchor_t = None
+        self.anchor_label = ""
+        self.anchor_iv: dict[str, float] = {}
+        self.side = dict(price=None, vol=None)
+        self.firm = dict(price=False, vol=False)
+        self.pending: dict[str, tuple[int, datetime] | None] = dict(price=None, vol=None)
+        self.since: datetime | None = None
+        self.flips = 0
+        self.iv_src: str | None = None
+        self.log: list[tuple[str, str]] = []   # (time, cell label) of each change today
+        self.opened = False
+
+    def _reset(self, now: datetime, px: float, label: str) -> None:
+        self.anchor_px, self.anchor_t, self.anchor_label = px, now, label
+        self.anchor_iv = {}
+        self.side, self.firm, self.pending = dict(price=None, vol=None), dict(price=False, vol=False), dict(price=None, vol=None)
+        self.since, self.flips, self.log = None, 0, []
+
+    def _step(self, dim: str, gap: float | None, band: float, now: datetime) -> bool:
+        """Move one side; True when it changed."""
+        if gap is None:
+            return False
+        raw = 1 if gap > 0 else -1 if gap < 0 else (self.side[dim] or 1)   # a tie keeps the side (or "rising")
+        if self.side[dim] is None:
+            if gap == 0:   # the anchor itself: no side yet
+                return False
+            self.side[dim] = raw
+            self.firm[dim] = abs(gap) >= band
+            return True
+        # before the reading has once been beyond the band (a lean) the side follows its sign, still after the hold
+        need = band if self.firm[dim] else 1e-12
+        if abs(gap) >= band:
+            self.firm[dim] = True
+        if raw == self.side[dim] or abs(gap) < need:
+            self.pending[dim] = None
+            return False
+        p = self.pending[dim]
+        if p is None or p[0] != raw:
+            self.pending[dim] = (raw, now)
+            return False
+        if (now - p[1]).total_seconds() >= self.dwell_s:
+            self.side[dim], self.pending[dim] = raw, None
+            return True
+        return False
+
+    def update(self, now: datetime, px: float, iv: float | None, iv_src: str | None) -> dict:
+        if self.day != now.date():
+            self.day = now.date()
+            at_open = OPEN <= now.time() < time(9, 35)
+            self._reset(now, px, f"cash open, {now:%H:%M}" if at_open else f"start of the run, {now:%H:%M}")
+            self.opened = now.time() >= OPEN
+        if not self.opened and now.time() >= OPEN:   # the cash open becomes the anchor of the day
+            self.opened = True
+            self._reset(now, px, f"cash open, {now:%H:%M}")
+        before = (self.side["price"], self.side["vol"])
+        pgap = (px / self.anchor_px - 1) * 100 if self.anchor_px else None
+        changed = self._step("price", pgap, self.px_band, now)
+        igap = None
+        if iv is not None and iv == iv and iv_src:
+            if iv_src != self.iv_src:   # another expiry: its own anchor (its first reading); the row keeps its side
+                self.iv_src = iv_src     # until the new source has moved beyond the band for the dwell time
+                self.firm["vol"], self.pending["vol"] = False, None
+            self.anchor_iv.setdefault(iv_src, iv)
+            igap = iv - self.anchor_iv[iv_src]
+            changed = self._step("vol", igap, self.iv_band, now) or changed
+        after = (self.side["price"], self.side["vol"])
+        if None not in after and after != before:
+            if None not in before:
+                self.flips += 1
+            self.since = now
+            self.log.append((now.strftime("%H:%M"), f"{'rising' if after[0] > 0 else 'falling'} price, "
+                                                   f"{'rising' if after[1] > 0 else 'falling'} vol"))
+            self.log = self.log[-12:]
+        pend = {d: (None if self.pending[d] is None else dict(side=self.pending[d][0],
+                    secs=round((now - self.pending[d][1]).total_seconds()))) for d in ("price", "vol")}
+        return dict(price=self.side["price"], vol=self.side["vol"], firm=dict(self.firm), pxGap=pgap, ivGap=igap,
+                    anchorPx=self.anchor_px, anchorIv=self.anchor_iv.get(self.iv_src) if self.iv_src else None,
+                    anchorLabel=self.anchor_label, ivSrc=self.iv_src, pxBand=self.px_band, ivBand=self.iv_band,
+                    dwell=self.dwell_s, since=self.since.strftime("%H:%M:%S") if self.since else None,
+                    held=round((now - self.since).total_seconds() / 60, 1) if self.since else None,
+                    flips=self.flips, pending=pend, log=list(self.log))
+
+
+def describe(st: dict, gamma: float, vanna: float, cell_: dict, levels: dict, fut: str = "ES") -> str:
+    """The plain read of the current cell: where price and implied vol stand against the anchor and why the cell is
+    what it is, then its impact on price action."""
+    p, v = st["pxGap"], st["ivGap"]
+    side = lambda d, w: ("above" if d > 0 else "below")   # noqa: E731
+    txt = (f"{fut} is {abs(p):.2f}% {side(p, 0)} its anchor ({st['anchorPx']:,.2f} at the {st['anchorLabel']})"
+           + (f" and ATM implied vol {abs(v):.2f} points {side(v, 0)} its anchor ({st['anchorIv']:.2f}%)" if v is not None else "")
+           + f": {cell_['label']}. {cell_['impact']}")
+    if not (st["firm"]["price"] and st["firm"]["vol"]):
+        txt += (f" Lean only: the market has not yet moved {st['pxBand']}% (price) and {st['ivBand']} vol points "
+                f"beyond the anchor.")
+    for d, name in (("price", "column"), ("vol", "row")):
+        q = st["pending"][d]
+        if q:
+            txt += (f" The {name} would change if the {'price' if d == 'price' else 'implied vol'} stays on the other "
+                    f"side another {max(0, st['dwell'] - q['secs']):.0f} seconds.")
+    return txt

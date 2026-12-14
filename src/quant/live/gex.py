@@ -382,7 +382,7 @@ def exposures(c: pd.DataFrame, spot: float, asof: datetime) -> pd.DataFrame:
     for k in ("vega_schwab", "theta_schwab"):
         if k not in c:
             c[k] = np.nan
-    cols = ["put_call", "expiry", "strike", "open_interest", "iv", "delta", "vega_schwab", "theta_schwab", "t",
+    cols = ["put_call", "expiry", "strike", "open_interest", "multiplier", "iv", "delta", "vega_schwab", "theta_schwab", "t",
             "bs_delta", "bs_vega", "bs_theta", *GREEKS]
     if c.empty:
         return pd.DataFrame(columns=cols)
@@ -440,6 +440,35 @@ def strike_table(c: pd.DataFrame, spot: float, asof: datetime) -> pd.DataFrame:
     return out.reindex(columns=cols).fillna(0.0).sort_index()
 
 
+def flips(x: pd.DataFrame, spot: float, band: float = 0.05, n: int = 201) -> dict:
+    """Where the dealers' net gamma and net vanna of the contracts in `x` (exposures() rows, every expiry) change sign,
+    looking at prices within `band` of `spot` with each contract's implied vol and time left held fixed:
+      gamma_flip   below it dealers are short gamma (they chase moves), above it long (they lean against them)
+      vanna_flip   on one side a rise in implied vol makes dealers sell, on the other buy (vanna_above: the sign of
+                   net vanna just above the flip)
+    The crossing nearest `spot` is taken; None when there is none in the window."""
+    out = dict(gamma_flip=None, vanna_flip=None, vanna_above=None)
+    if x.empty:
+        return out
+    grid = spot * np.linspace(1 - band, 1 + band, n)
+    k, sig, t = x.strike.to_numpy(), x.iv.to_numpy() / 100.0, x.t.to_numpy()
+    w = np.where(x.put_call.to_numpy() == "CALL", 1.0, -1.0) * x.open_interest.to_numpy() * x.multiplier.to_numpy()
+    s, sd = grid[:, None], sig * np.sqrt(t)
+    d1 = (np.log(s / k) + 0.5 * sd ** 2) / sd
+    phi = np.exp(-0.5 * d1 ** 2) / math.sqrt(2 * math.pi)
+    prof = dict(gamma=(phi / (s * sd) * w).sum(axis=1) * grid ** 2, vanna=(-phi * (d1 - sd) / sig * w).sum(axis=1) * grid)
+    for name, p in prof.items():
+        cross = np.flatnonzero(np.diff(np.sign(p)) != 0)
+        if not len(cross):
+            continue
+        i = cross[np.argmin(np.abs(grid[cross] - spot))]
+        lvl = grid[i] - p[i] * (grid[i + 1] - grid[i]) / (p[i + 1] - p[i])
+        out[f"{name}_flip"] = round(float(lvl), 2)
+        if name == "vanna":
+            out["vanna_above"] = 1 if p[i + 1] > 0 else -1
+    return out
+
+
 def atm_iv(x: pd.DataFrame, spot: float) -> float:
     """At-the-money implied volatility of one expiry's contracts, percent: calls and puts averaged per strike, then
     interpolated linearly between the two strikes around `spot` (the nearest strike when the price is outside them),
@@ -462,12 +491,13 @@ def term_greeks(c: pd.DataFrame, spot: float, asof: datetime) -> dict:
       strikes   per strike, all expiries added up: GREEKS columns plus call_oi, put_oi
       expiries  per expiry: GREEKS columns, oi (contracts), dte (calendar days) and atm_iv (atm_iv(), percent)
       totals    each of GREEKS over everything, plus contracts and expiries
-      check     greek_check() against Schwab's own greeks"""
+      check     greek_check() against Schwab's own greeks
+      flips     flips(): the all-expiries gamma flip and vanna flip"""
     x = exposures(c, spot, asof)
     g = list(GREEKS)
     if x.empty:
         return dict(strikes=pd.DataFrame(columns=g + ["call_oi", "put_oi"]), expiries=pd.DataFrame(columns=g + ["oi", "dte", "atm_iv"]),
-                    totals=dict({k: 0.0 for k in g}, contracts=0, expiries=0), check=greek_check(x))
+                    totals=dict({k: 0.0 for k in g}, contracts=0, expiries=0), check=greek_check(x), flips=flips(x, spot))
     strikes = x.groupby("strike")[g].sum()
     strikes["call_oi"] = x[x.put_call == "CALL"].groupby("strike").open_interest.sum()
     strikes["put_oi"] = x[x.put_call == "PUT"].groupby("strike").open_interest.sum()
@@ -477,4 +507,5 @@ def term_greeks(c: pd.DataFrame, spot: float, asof: datetime) -> dict:
     exps["atm_iv"] = pd.Series({e: atm_iv(q, spot) for e, q in x.groupby("expiry")})
     totals = {k: float(x[k].sum()) for k in g}
     totals.update(contracts=int(len(x)), expiries=int(x.expiry.nunique()))
-    return dict(strikes=strikes.fillna(0.0).sort_index(), expiries=exps.sort_index(), totals=totals, check=greek_check(x))
+    return dict(strikes=strikes.fillna(0.0).sort_index(), expiries=exps.sort_index(), totals=totals, check=greek_check(x),
+                flips=flips(x, spot))

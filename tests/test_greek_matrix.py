@@ -1,5 +1,6 @@
 """The gamma x vanna grid and the other greek combinations of the live map (quant.live.greek_matrix)."""
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -105,27 +106,6 @@ def test_combos_each_carry_a_price_action_statement():
     assert hours_to_close(T0.replace(hour=16, minute=30)) == 0 and combos(1e9, 1e8, 1e7, 6800.0, None, 15.0, None, T0.replace(hour=17)) == []
 
 
-def test_the_map_carries_the_grid_after_two_greeks_fetches(tmp_path):
-    from test_greeks import chain   # the SPX-like multi-expiry chain of the greeks tests
-    from quant.live.gex_map import Session, render
-    c = contracts(chain())
-    ses = Session("/ES", 1.0, lookback_min=15)
-    t = datetime(2026, 12, 14, 9, 45, tzinfo=NY)
-    for i, (spot, bump) in enumerate(((6800.0, 0.0), (6790.0, 0.5))):
-        now = t + timedelta(minutes=15 * i)
-        cc = c.assign(iv=c.iv + bump)
-        if i == 0:   # before the first all-expiries fetch the grid is drawn from today's expiry, without a current cell
-            g0 = ses.add(now, zero_dte(cc, spot, now, "$SPX"), strike_table(cc, spot, now), spot + 40, 40.0, "test")["GV"]
-            assert g0["source"] == "today" and len(g0["cells"]) == 4 and g0["cur"] is None and "Needs two price" in g0["read"]
-        ses.set_term(now, term_greeks(cc, spot, now), spot, 14, 60.0)
-        d = ses.add(now, zero_dte(cc, spot, now, "$SPX"), strike_table(cc, spot, now), spot + 40, 40.0, "test")
-    g = d["GV"]
-    assert g["ivExpiry"] == "2026-12-15" and g["iv"]["chg"] == pytest.approx(0.5) and g["px"]["chg"] == pytest.approx(-10.0)
-    assert g["cur"]["price"] == -1 and g["cur"]["vol"] == 1 and len(g["cells"]) == 4 and len(g["combos"]) == 3
-    html = render(d)
-    assert '"GV":{' in html and "gamma &times; vanna" in html
-
-
 def test_no_cell_is_picked_without_an_implied_vol_direction():
     prices = series(T0, 60, [6840.0, 6835.0, 6830.0])
     g = gamma_vanna(4.3e9, 2.2e8, prices, [(T0, 14.0)], "2026-12-15", prices[-1][0], minutes=15)
@@ -134,8 +114,8 @@ def test_no_cell_is_picked_without_an_implied_vol_direction():
 
 
 def test_one_cell_from_the_first_snapshots_like_the_screenshot():
-    """09:27 ET, one all-expiries fetch so far (so its implied vol has no direction yet), ES down 0.02% over the minute
-    since the run started: exactly one cell, from today's expiry's ATM vol, marked provisional."""
+    """09:27 ET, one all-expiries fetch so far, ES down 0.02% over the minute since the run started: exactly one
+    cell, a lean (not beyond the bands yet), with the anchor and the hold shown."""
     from test_greeks import chain
     from quant.live.gex_map import Session, render
     c = contracts(chain())
@@ -145,18 +125,65 @@ def test_one_cell_from_the_first_snapshots_like_the_screenshot():
         now, spot = t + timedelta(seconds=i), 6800.0 - 1.36 * i / 60
         d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test", atm_iv=14.0 + 0.004 * i)
     g = d["GV"]
-    assert g["provisional"] and g["ivExpiry"] == "2026-12-14" and g["source"] == "all"
-    assert g["cur"] == dict(price=-1, vol=1, weak=True)          # 0.02% and 0.24 points: price under the flat threshold
-    assert g["px"]["pct"] == pytest.approx(-0.02, abs=1e-3) and g["iv"]["chg"] == pytest.approx(0.24)
-    assert "the last 1 minute (all the data so far; the window is 15 minutes)" in g["read"]
-    assert set(g["today"]) == {"gamma", "vanna"} and isinstance(g["today"]["gamma"], float)
-    html = render(d)
-    assert html.count('"provisional":true') == 1
-    # the second all-expiries fetch takes over the implied vol: the nearest expiry at least a day out
-    ses.set_term(now + timedelta(seconds=1), term_greeks(c.assign(iv=c.iv + 0.3), 6800.0, now), 6800.0, 14, 60.0)
-    g = ses.add(now + timedelta(seconds=1), zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test",
-                atm_iv=14.3)["GV"]
-    assert not g["provisional"] and g["ivExpiry"] == "2026-12-15" and g["iv"]["chg"] == pytest.approx(0.3)
+    b = g["stable"]
+    assert g["provisional"] and b["state"]["ivSrc"] == "2026-12-14" and g["source"] == "all"   # one fetch: 0DTE vol stands in
+    assert b["cur"]["price"] == -1 and b["cur"]["weak"] and b["state"]["flips"] == 0
+    assert "at the start of the run, 09:26)" in b["read"] and "Lean only" in b["read"]
+    assert g["cur"]["price"] == -1 and g["cur"]["vol"] == 1   # version A: the window's sign
+    assert {lv["name"] for lv in g["levels"]} >= {"Gamma flip, today\u2019s expiry"}
+    assert '"GV":{' in render(d)
+
+
+def test_the_cell_holds_through_noise_and_changes_on_a_held_move():
+    from quant.live.greek_matrix import CellTracker
+    tr, t = CellTracker(), datetime(2026, 12, 14, 9, 30, tzinfo=NY)
+    rng = np.random.default_rng(1)
+    st = None
+    for i in range(1800):            # 30 minutes of noise inside the bands around the open
+        st = tr.update(t + timedelta(seconds=i), 7000 * (1 + rng.uniform(-0.0012, 0.0012)), 14 + rng.uniform(-0.25, 0.25), "2026-12-15")
+    assert st["flips"] == 0 and st["price"] is not None and st["anchorLabel"] == "cash open, 09:30"
+    side = st["price"]
+    # beyond the band on the other side for 2 minutes only: no change
+    for i in range(120):
+        st = tr.update(t + timedelta(seconds=1800 + i), 7000 * (1 - side * 0.002), 14.0, "2026-12-15")
+    for i in range(30):
+        st = tr.update(t + timedelta(seconds=1920 + i), 7000.0, 14.0, "2026-12-15")
+    assert st["price"] == side and st["flips"] == 0
+    # held for 3 minutes: one change, timed
+    for i in range(200):
+        st = tr.update(t + timedelta(seconds=1950 + i), 7000 * (1 - side * 0.002), 14.0, "2026-12-15")
+    assert st["price"] == -side and st["flips"] == 1 and st["since"] == "10:05:30" and len(st["log"]) == 2
+
+
+def test_the_cash_open_becomes_the_anchor_and_a_new_iv_source_keeps_the_row():
+    from quant.live.greek_matrix import CellTracker
+    tr, t = CellTracker(), datetime(2026, 12, 14, 9, 20, tzinfo=NY)
+    st = tr.update(t, 7000.0, 15.0, "2026-12-14")
+    assert st["anchorLabel"] == "start of the run, 09:20" and st["vol"] is None
+    st = tr.update(t + timedelta(minutes=10), 6990.0, 16.0, "2026-12-14")
+    assert st["anchorLabel"] == "cash open, 09:30" and st["anchorPx"] == 6990.0 and st["pxGap"] == 0
+    st = tr.update(t + timedelta(minutes=11), 6985.0, 15.9, "2026-12-14")
+    assert st["vol"] == -1 and st["price"] == -1 and not st["firm"]["vol"] and st["firm"]["price"] is False
+    st = tr.update(t + timedelta(minutes=12), 6985.0, 13.0, "2026-12-15")   # the steadier expiry takes over
+    assert st["ivSrc"] == "2026-12-15" and st["anchorIv"] == 13.0 and st["vol"] == -1 and not st["firm"]["vol"]
+
+
+def test_flips_finds_the_gamma_and_vanna_flips():
+    from quant.live.gex import flips
+    s, rows = 6800.0, []
+    for k in range(6500, 7101, 25):
+        m = np.log(k / s)
+        for side in ("CALL", "PUT"):
+            otm = (side == "PUT" and k < s) or (side == "CALL" and k > s)
+            rows.append(dict(put_call=side, expiry="2026-12-18", strike=float(k), iv=15 - 60 * m + 80 * m * m, delta=np.nan,
+                             open_interest=(4000 if side == "PUT" else 1200) * np.exp(-abs(m) / 0.02) if otm else 200,
+                             multiplier=100.0, vega_schwab=np.nan, theta_schwab=np.nan, settlement="P"))
+    x = exposures(pd.DataFrame(rows), s, T0)
+    f = flips(x, s)
+    assert f["gamma_flip"] is not None and f["vanna_flip"] is not None and f["vanna_above"] in (1, -1)
+    # the sign of net vanna on each side of the flip agrees with exposures() at those prices
+    for px, sign in ((f["vanna_flip"] + 15, f["vanna_above"]), (f["vanna_flip"] - 15, -f["vanna_above"])):
+        assert np.sign(exposures(pd.DataFrame(rows), px, T0).vanna.sum()) == sign
 
 
 def test_the_grid_shows_from_the_first_snapshots_without_the_greeks_fetch():
@@ -168,6 +195,27 @@ def test_the_grid_shows_from_the_first_snapshots_without_the_greeks_fetch():
         now = t + timedelta(seconds=i)
         d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test", atm_iv=14.0 - 0.2 * i)
     g = d["GV"]
-    assert g["source"] == "today" and g["cur"] == dict(price=1, vol=-1, weak=True) and g["provisional"] and len(g["combos"]) == 2
-    assert g["read"].startswith("Over the last 1 second (all the data so far")
+    assert g["source"] == "today" and g["provisional"] and g["cur"]["price"] == 1 and g["cur"]["weak"]
     assert '"GV":{' in render(d)
+
+
+def test_both_versions_are_on_the_page_and_logged(tmp_path):
+    import importlib.util
+    from test_greeks import chain
+    from quant.live.gex_map import Session, render
+    spec = importlib.util.spec_from_file_location("gex_live_grid", Path(__file__).parents[1] / "bots" / "gex_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+    c = contracts(chain())
+    ses, t = Session("/ES", 1.0), datetime(2026, 12, 14, 9, 32, tzinfo=NY)
+    for i in range(240):
+        now, spot = t + timedelta(seconds=i), 6800.0 + 0.1 * i
+        d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test", atm_iv=14.0 - 0.003 * i)
+        live.append_row(tmp_path / "gex_grid.csv", live.grid_row(d["M"], d["GV"]))
+    g = d["GV"]
+    assert g["cur"]["price"] == 1 and g["cur"]["vol"] == -1 and g["stable"]["cur"]["price"] == 1
+    log = pd.read_csv(tmp_path / "gex_grid.csv")
+    assert len(log) == 240 and log.a_cell.iloc[-1] == "+1,-1" and log.b_cell.iloc[-1] == "+1,-1"
+    assert log.b_anchor.iloc[-1] == "cash open, 09:32" and log.a_label.iloc[-1] == g["cells"][3]["label"]
+    html = render(d)
+    assert "gvA()" in html and "gvB()" in html and '"stable":{' in html

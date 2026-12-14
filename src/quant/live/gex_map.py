@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from quant.live.greek_matrix import LOOKBACK_MIN, combos, gamma_vanna
+from quant.live.greek_matrix import LOOKBACK_MIN, CellTracker, cell, combos, describe, gamma_vanna
 
 TEMPLATE = Path(__file__).with_name("gex_map_template.html")
 HALF_WIDTH = 0.0265  # share of the index price each side of it shown on the strike ladders (200 points on SPX)
@@ -55,6 +55,7 @@ class Session:
         self.term_ser: list[dict] = []
         self.iv0_ser: list[tuple[datetime, float]] = []   # today's expiry's ATM implied vol at every snapshot
         self.iv0_exp: str | None = None
+        self.cells = CellTracker()        # the grid's current cell, with a dead band and a minimum hold
         self.snaps: list[dict] = []   # the first snapshot, then the last KEEP_S seconds: dict(t, z, vol, fut, basis, ratio)
         self.n = 0                    # snapshots taken in this run
         self.hist: list[dict] = []    # one point per snapshot for the level history
@@ -77,7 +78,7 @@ class Session:
         tm = {v: _f(tot[c] / 1e6) for c, v in TERM_GREEKS.items()}
         self.term_ser.append(dict(t=now, gex=float(tot["gex"]), vanna=float(tot["vanna"]), charm=float(tot["charm"]),
                                   iv={str(e)[:10]: float(r.atm_iv) for e, r in ex.iterrows() if pd.notna(r.atm_iv)},
-                                  dte={str(e)[:10]: int(r.dte) for e, r in ex.iterrows()}))
+                                  dte={str(e)[:10]: int(r.dte) for e, r in ex.iterrows()}, flips=dict(g.get("flips") or {})))
         self.term_ser = self._trim(self.term_ser, now)
         self.term_hist.append(dict(t=now.strftime("%H:%M:%S"), **tm))
         step = -(-len(self.term_hist) // HIST)
@@ -93,33 +94,74 @@ class Session:
 
     def matrix(self, now: datetime, flip: float | None, spot: float, today_gamma: float = 0.0, today_vanna: float = 0.0,
                today_charm: float = 0.0) -> dict:
-        """The gamma x vanna grid and the other greek combinations (greek_matrix), with one current cell at most.
-        Gamma and vanna: the latest all-expiries totals, or today's expiry (`today_*`, $) before the first all-expiries
-        fetch. Implied vol direction: the ATM vol of the nearest expiry at least one day out from the all-expiries
-        fetch (today's is dominated by the hours left) once there are two of its readings; before that, provisionally,
-        today's expiry's ATM vol from the map snapshots (iv0_ser), so a single cell is picked within seconds."""
+        """The gamma x vanna grid, its one current cell and the other greek combinations (greek_matrix).
+        Gamma and vanna: the latest all-expiries totals (and their gamma and vanna flips), or today's expiry (`today_*`,
+        $) before the first all-expiries fetch. The current cell comes from CellTracker: the future's price and the ATM
+        implied vol against their values at the cash open, with a dead band and a minimum hold. The implied vol is the
+        ATM vol of the nearest expiry at least one day out from the all-expiries fetch (today's is dominated by the
+        hours left); before that fetch, today's expiry's ATM vol from the map snapshots stands in (provisional). The
+        dollar size of the hedges is measured over the lookback window."""
         zero = dict(gamma=today_gamma, vanna=today_vanna)
         last = self.term_ser[-1] if self.term_ser else None
         ref = ivs = None
         if last:
             ref = next((e for e in sorted(last["iv"]) if last["dte"].get(e, 0) >= 1), None) or next(iter(sorted(last["iv"])), None)
-            ivs = [(p["t"], p["iv"][ref]) for p in self.term_ser if ref in p["iv"]]
-        provisional = not ivs or len(ivs) < 2
+            ivs = [(p["t"], p["iv"][ref]) for p in self.term_ser if ref in p["iv"]] if ref else None
+        provisional = not ivs or len(ivs) < 2   # one reading has no direction yet: today's expiry stands in
         if provisional:
             ref, ivs = (self.iv0_exp or "today's"), self.iv0_ser
         g, v, ch = (last["gex"], last["vanna"], last["charm"]) if last else (today_gamma, today_vanna, today_charm)
         gv = gamma_vanna(g, v, self.px_ser, ivs, ref, now, self.lookback_min,
                          gammas=[(p["t"], p["gex"]) for p in self.term_ser] if last else None,
                          vannas=[(p["t"], p["vanna"]) for p in self.term_ser] if last else None)
-        trend = None
-        if gv.get("iv") and gv["iv"]["minutes"] >= 1:
-            trend = gv["iv"]["chg"] / gv["iv"]["minutes"] * 60
+        st = self.cells.update(now, self.px_ser[-1][1], ivs[-1][1] if ivs else None, ref if ivs else None)
+        # version A (cur / read, from gamma_vanna): the sign of the change over the lookback window; version B
+        # (stable): CellTracker, against the cash-open anchor with a dead band and a hold. Both are shown and logged.
+        sb = dict(state=st, cur=None, read="Waiting for an implied vol reading to pick the cell.")
+        if st["price"] is not None and st["vol"] is not None:
+            c = cell(g, v, st["price"], st["vol"])
+            sb.update(cur=dict(price=st["price"], vol=st["vol"], weak=not (st["firm"]["price"] and st["firm"]["vol"])),
+                      read=describe(st, g, v, c, {}, self.future.lstrip("/")))
+        gv["stable"] = sb
+        trend = None   # vol points per hour: the implied vol's move from its anchor, once 15 minutes have passed
+        mins = (now - self.cells.anchor_t).total_seconds() / 60 if self.cells.anchor_t else 0.0
+        if st["ivGap"] is not None and mins >= 15:
+            trend = st["ivGap"] / mins * 60
         iv_today = (next((last["iv"][e] for e in sorted(last["iv"]) if last["dte"].get(e) == 0), None) if last
                     else (self.iv0_ser[-1][1] if self.iv0_ser else None))
+        gv["levels"] = self.level_notes(spot, (last or {}).get("flips") or {}, flip)
         gv["combos"] = combos(g, v, ch, spot, flip, iv_today, trend, now)
         gv.update(fetched=last["t"].strftime("%H:%M:%S") if last else None, source="all" if last else "today", today=zero,
                   provisional=bool(provisional and gv.get("cur")))
         return gv
+
+    def level_notes(self, spot: float, fl: dict, flip0: float | None) -> list[dict]:
+        """The levels the grid's gamma and vanna signs turn on, on the future, each with where the future is and what
+        crossing it does to price action."""
+        cur = self.snaps[-1] if self.snaps else dict(basis=0.0, ratio=1.0, fut=spot)
+        on = lambda k: k * cur["ratio"] + cur["basis"]   # noqa: E731
+        fut, name, out = cur["fut"], self.future.lstrip("/"), []
+        g = fl.get("gamma_flip")
+        if g is not None:
+            d = fut - on(g)
+            out.append(dict(name="Gamma flip, all expiries", level=round(on(g), 2), dist=round(d, 2),
+                            impact=(f"{name} is {abs(d):,.1f} points {'above' if d >= 0 else 'below'}: dealers are "
+                                    + ("long gamma here, selling rallies and buying dips (range, mean reversion). Below it they chase moves."
+                                       if d >= 0 else "short gamma here, chasing moves (trend, wider ranges). Above it they damp them."))))
+        if flip0 is not None:
+            d = fut - on(flip0)
+            out.append(dict(name="Gamma flip, today\u2019s expiry", level=round(on(flip0), 2), dist=round(d, 2),
+                            impact=f"{name} is {abs(d):,.1f} points {'above' if d >= 0 else 'below'}: the same-day options "
+                                   + ("damp moves here." if d >= 0 else "amplify moves here.")))
+        vf, above = fl.get("vanna_flip"), fl.get("vanna_above")
+        if vf is not None and above:
+            d = fut - on(vf)
+            here = above if d >= 0 else -above   # sign of net vanna where the future is
+            out.append(dict(name="Vanna flip, all expiries", level=round(on(vf), 2), dist=round(d, 2),
+                            impact=(f"{name} is {abs(d):,.1f} points {'above' if d >= 0 else 'below'}: here a rise in implied "
+                                    f"vol makes dealers {'sell' if here > 0 else 'buy'} and a fall makes them {'buy' if here > 0 else 'sell'}. "
+                                    f"Across it the vanna row of the grid reverses.")))
+        return out
 
     def _back(self, minutes: float) -> dict | None:
         """The snapshot closest to `minutes` before the latest one (None when the run is younger than that)."""

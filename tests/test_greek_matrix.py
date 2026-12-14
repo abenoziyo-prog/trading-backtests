@@ -126,11 +126,37 @@ def test_the_map_carries_the_grid_after_two_greeks_fetches(tmp_path):
     assert '"GV":{' in html and "gamma &times; vanna" in html
 
 
-def test_price_only_before_a_second_implied_vol_reading():
+def test_no_cell_is_picked_without_an_implied_vol_direction():
     prices = series(T0, 60, [6840.0, 6835.0, 6830.0])
     g = gamma_vanna(4.3e9, 2.2e8, prices, [(T0, 14.0)], "2026-12-15", prices[-1][0], minutes=15)
-    assert g["cur"] == dict(price=-1, vol=None, weak=True) and g["iv"] is None and g["flows"]["vanna"] is None
-    assert g["flows"]["gamma"] > 0 and "price falling" in g["read"] and g["gammaSide"] == "long"
+    assert g["cur"] is None and g["iv"] is None and g["flows"]["vanna"] is None and g["flows"]["gamma"] > 0
+    assert "Waiting for a second implied-vol reading" in g["read"] and "the window is 15 minutes" in g["read"]
+
+
+def test_one_cell_from_the_first_snapshots_like_the_screenshot():
+    """09:27 ET, one all-expiries fetch so far (so its implied vol has no direction yet), ES down 0.02% over the minute
+    since the run started: exactly one cell, from today's expiry's ATM vol, marked provisional."""
+    from test_greeks import chain
+    from quant.live.gex_map import Session, render
+    c = contracts(chain())
+    ses, t = Session("/ES", 1.0), datetime(2026, 12, 14, 9, 26, 44, tzinfo=NY)
+    ses.set_term(t, term_greeks(c, 6800.0, t), 6800.0, 14, 60.0)
+    for i in range(61):
+        now, spot = t + timedelta(seconds=i), 6800.0 - 1.36 * i / 60
+        d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test", atm_iv=14.0 + 0.004 * i)
+    g = d["GV"]
+    assert g["provisional"] and g["ivExpiry"] == "2026-12-14" and g["source"] == "all"
+    assert g["cur"] == dict(price=-1, vol=1, weak=True)          # 0.02% and 0.24 points: price under the flat threshold
+    assert g["px"]["pct"] == pytest.approx(-0.02, abs=1e-3) and g["iv"]["chg"] == pytest.approx(0.24)
+    assert "the last 1 minute (all the data so far; the window is 15 minutes)" in g["read"]
+    assert set(g["today"]) == {"gamma", "vanna"} and isinstance(g["today"]["gamma"], float)
+    html = render(d)
+    assert html.count('"provisional":true') == 1
+    # the second all-expiries fetch takes over the implied vol: the nearest expiry at least a day out
+    ses.set_term(now + timedelta(seconds=1), term_greeks(c.assign(iv=c.iv + 0.3), 6800.0, now), 6800.0, 14, 60.0)
+    g = ses.add(now + timedelta(seconds=1), zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test",
+                atm_iv=14.3)["GV"]
+    assert not g["provisional"] and g["ivExpiry"] == "2026-12-15" and g["iv"]["chg"] == pytest.approx(0.3)
 
 
 def test_the_grid_shows_from_the_first_snapshots_without_the_greeks_fetch():
@@ -140,7 +166,8 @@ def test_the_grid_shows_from_the_first_snapshots_without_the_greeks_fetch():
     ses, t = Session("/ES", 1.0), datetime(2026, 12, 14, 9, 17, tzinfo=NY)
     for i, spot in enumerate((6800.0, 6801.0)):
         now = t + timedelta(seconds=i)
-        d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test")
+        d = ses.add(now, zero_dte(c, spot, now, "$SPX"), strike_table(c, spot, now), spot + 1, 1.0, "test", atm_iv=14.0 - 0.2 * i)
     g = d["GV"]
-    assert g["source"] == "today" and g["cur"]["price"] == 1 and g["cur"]["vol"] is None and len(g["combos"]) == 1
+    assert g["source"] == "today" and g["cur"] == dict(price=1, vol=-1, weak=True) and g["provisional"] and len(g["combos"]) == 2
+    assert g["read"].startswith("Over the last 1 second (all the data so far")
     assert '"GV":{' in render(d)

@@ -53,6 +53,8 @@ class Session:
         # fetch the ATM implied vol per expiry and the net gamma, vanna and charm of all expiries ($)
         self.px_ser: list[tuple[datetime, float]] = []
         self.term_ser: list[dict] = []
+        self.iv0_ser: list[tuple[datetime, float]] = []   # today's expiry's ATM implied vol at every snapshot
+        self.iv0_exp: str | None = None
         self.snaps: list[dict] = []   # the first snapshot, then the last KEEP_S seconds: dict(t, z, vol, fut, basis, ratio)
         self.n = 0                    # snapshots taken in this run
         self.hist: list[dict] = []    # one point per snapshot for the level history
@@ -91,27 +93,32 @@ class Session:
 
     def matrix(self, now: datetime, flip: float | None, spot: float, today_gamma: float = 0.0, today_vanna: float = 0.0,
                today_charm: float = 0.0) -> dict:
-        """The gamma x vanna grid and the other greek combinations (greek_matrix), from the latest all-expiries greeks
-        and the price and ATM implied vol over the lookback window. The implied vol is the ATM vol of the nearest expiry
-        at least one day out (today's is dominated by the hours left). Before the first all-expiries fetch (or with that
-        fetch off) the grid is still drawn, from today's expiry (`today_*`, $), with the price direction only."""
-        today = dict(gamma=today_gamma, vanna=today_vanna)
-        if not self.term_ser:
-            gv = gamma_vanna(today_gamma, today_vanna, self.px_ser, [], None, now, self.lookback_min)
-            gv["combos"] = combos(today_gamma, today_vanna, today_charm, spot, flip, None, None, now)
-            gv.update(fetched=None, source="today", today=today)
-            return gv
-        last = self.term_ser[-1]
-        ref = next((e for e in sorted(last["iv"]) if last["dte"].get(e, 0) >= 1), None) or next(iter(sorted(last["iv"])), None)
-        ivs = [(p["t"], p["iv"][ref]) for p in self.term_ser if ref in p["iv"]]
-        gv = gamma_vanna(last["gex"], last["vanna"], self.px_ser, ivs, ref, now, self.lookback_min,
-                         gammas=[(p["t"], p["gex"]) for p in self.term_ser], vannas=[(p["t"], p["vanna"]) for p in self.term_ser])
+        """The gamma x vanna grid and the other greek combinations (greek_matrix), with one current cell at most.
+        Gamma and vanna: the latest all-expiries totals, or today's expiry (`today_*`, $) before the first all-expiries
+        fetch. Implied vol direction: the ATM vol of the nearest expiry at least one day out from the all-expiries
+        fetch (today's is dominated by the hours left) once there are two of its readings; before that, provisionally,
+        today's expiry's ATM vol from the map snapshots (iv0_ser), so a single cell is picked within seconds."""
+        zero = dict(gamma=today_gamma, vanna=today_vanna)
+        last = self.term_ser[-1] if self.term_ser else None
+        ref = ivs = None
+        if last:
+            ref = next((e for e in sorted(last["iv"]) if last["dte"].get(e, 0) >= 1), None) or next(iter(sorted(last["iv"])), None)
+            ivs = [(p["t"], p["iv"][ref]) for p in self.term_ser if ref in p["iv"]]
+        provisional = not ivs or len(ivs) < 2
+        if provisional:
+            ref, ivs = (self.iv0_exp or "today's"), self.iv0_ser
+        g, v, ch = (last["gex"], last["vanna"], last["charm"]) if last else (today_gamma, today_vanna, today_charm)
+        gv = gamma_vanna(g, v, self.px_ser, ivs, ref, now, self.lookback_min,
+                         gammas=[(p["t"], p["gex"]) for p in self.term_ser] if last else None,
+                         vannas=[(p["t"], p["vanna"]) for p in self.term_ser] if last else None)
         trend = None
         if gv.get("iv") and gv["iv"]["minutes"] >= 1:
             trend = gv["iv"]["chg"] / gv["iv"]["minutes"] * 60
-        today = next((last["iv"][e] for e in sorted(last["iv"]) if last["dte"].get(e) == 0), None)
-        gv["combos"] = combos(last["gex"], last["vanna"], last["charm"], spot, flip, today, trend, now)
-        gv.update(fetched=last["t"].strftime("%H:%M:%S"), source="all", today=today)
+        iv_today = (next((last["iv"][e] for e in sorted(last["iv"]) if last["dte"].get(e) == 0), None) if last
+                    else (self.iv0_ser[-1][1] if self.iv0_ser else None))
+        gv["combos"] = combos(g, v, ch, spot, flip, iv_today, trend, now)
+        gv.update(fetched=last["t"].strftime("%H:%M:%S") if last else None, source="all" if last else "today", today=zero,
+                  provisional=bool(provisional and gv.get("cur")))
         return gv
 
     def _back(self, minutes: float) -> dict | None:
@@ -121,7 +128,8 @@ class Session:
         return old[-1] if old else None
 
     def add(self, now: datetime, z: dict, table: pd.DataFrame, fut_last: float, basis: float, basis_note: str,
-            index_quote: float | None = None, fetch_s: float | None = None, ratio: float = 1.0, oi_note: str | None = None) -> dict:
+            index_quote: float | None = None, fetch_s: float | None = None, ratio: float = 1.0, oi_note: str | None = None,
+            atm_iv: float | None = None) -> dict:
         """Register one snapshot (z = zero_dte row and table = strike_table, both computed at the index price
         (fut_last - basis) / ratio) and return the data the page shows. A level on the future is level * ratio + basis:
         an index uses ratio 1 and its basis, an ETF (SPY, QQQ) basis 0 and the price ratio future / ETF."""
@@ -130,6 +138,10 @@ class Session:
         self.snaps = self.snaps[:1] + [s for s in self.snaps[1:] if (now - s["t"]).total_seconds() <= KEEP_S] + [cur]
         self.n += 1
         self.px_ser = self._trim(self.px_ser + [(now, float(fut_last))], now)
+        if atm_iv is not None and atm_iv == atm_iv:   # today's expiry's ATM vol (`atm_iv`, percent), not NaN
+            if self.iv0_exp != z.get("expiry"):   # a new expiry (the next day's after the close): start over
+                self.iv0_ser, self.iv0_exp = [], z.get("expiry")
+            self.iv0_ser = self._trim(self.iv0_ser + [(now, float(atm_iv))], now)
         self.hist.append(dict(t=now.strftime("%H:%M:%S"), fut=_f(fut_last), net=_f((z.get("net_gex") or 0) / 1e9, 3),
                               flip=_f(_lvl(cur, "gamma_flip")), cw=_f(_lvl(cur, "call_wall")), pw=_f(_lvl(cur, "put_wall"))))
         first, prev, five = self.snaps[0], (self.snaps[-2] if len(self.snaps) > 1 else None), self._back(5)

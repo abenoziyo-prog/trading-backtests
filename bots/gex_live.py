@@ -104,7 +104,7 @@ sys.path.insert(0, str(ROOT / "bots"))
 
 import gex_snapshot as snap  # noqa: E402
 from quant.live.greek_matrix import LOOKBACK_MIN  # noqa: E402
-from quant.live.gex import cash_open, check_basis, contracts, futures_levels, spot_of, strike_table, term_greeks, zero_dte  # noqa: E402
+from quant.live.gex import atm_iv, cash_open, check_basis, contracts, futures_levels, spot_of, strike_table, term_greeks, zero_dte  # noqa: E402
 from quant.live.gex_map import Session, page_name, write, write_frame  # noqa: E402
 from quant.live.schwab_feed import LivePrice, ReadOnlyClient, history_bars, make_client, run_price_stream  # noqa: E402
 
@@ -404,8 +404,9 @@ def cycle(client: ReadOnlyClient, ses: Session, symbol: str, now: datetime, stat
     state["spot"] = spot
     c, note = prior_oi(client, symbol, now, state, out, c)
     z = zero_dte(c, spot, now, symbol)
+    near = c[c.expiry == z.get("expiry")] if z.get("expiry") else c.iloc[:0]
     data = ses.add(now, z, strike_table(c, spot, now), state["fut"], state["basis"], state["note"], index_quote, fetch_s,
-                   state["ratio"], note)
+                   state["ratio"], note, atm_iv(near[near.iv.notna()], spot) if len(near) else None)
     write(out / "live" / page_name(ses.future, ses.index), data)
     m = data["M"]
     a, b = state["ratio"], state["basis"]

@@ -87,6 +87,14 @@ def _change(series: list[tuple[datetime, float]], now: datetime, minutes: float)
     return v1, v0, (t1 - t0).total_seconds() / 60
 
 
+def _span(m: float, window: float) -> str:
+    """'the last 15 minutes', or for a run younger than the window 'the last 40 seconds (all the data so far; the
+    window is 15 minutes)'."""
+    n = round(m * 60) if m < 1 else round(m)
+    t = f"{n} {'second' if m < 1 else 'minute'}{'' if n == 1 else 's'}"
+    return f"the last {t}" + (f" (all the data so far; the window is {window:.0f} minutes)" if m < window - 0.5 else "")
+
+
 def gamma_vanna(gamma: float, vanna: float, prices: list[tuple[datetime, float]], ivs: list[tuple[datetime, float]],
                 iv_expiry: str | None, now: datetime, minutes: float = LOOKBACK_MIN, gammas=None, vannas=None) -> dict:
     """The grid for the dealers' net `gamma` ($ per 1%) and net `vanna` ($ per vol point), with the current cell from
@@ -105,14 +113,11 @@ def gamma_vanna(gamma: float, vanna: float, prices: list[tuple[datetime, float]]
         out.update(cur=None, px=None, iv=None, flows=None, read="Needs two price snapshots to place the market on the grid.")
         return out
     pct = (px[0] / px[1] - 1) * 100 if px[1] else 0.0
-    if iv is None:   # price direction only: the column is known, the row waits for a second implied-vol reading
-        pdir = 1 if pct >= 0 else -1
+    if iv is None:   # no implied-vol direction yet: no cell is picked (one cell or none, never a column)
         out["px"] = dict(now=px[0], then=px[1], chg=px[0] - px[1], pct=pct, minutes=px[2], flat=abs(pct) < PX_FLAT)
-        out.update(iv=None, cur=dict(price=pdir, vol=None, weak=True), flows=dict(gamma=-gamma * pct, vanna=None, net=None, bigger=None))
-        out["read"] = (f"Over the last {px[2]:.0f} minutes price is {'up' if pdir > 0 else 'down'} {abs(pct):.2f}%, so the market "
-                       f"is in the \u201cprice {'rising' if pdir > 0 else 'falling'}\u201d column; dealer gamma hedging of "
-                       f"{_money(-gamma * pct)}. The row (implied vol rising or falling) needs two readings of the ATM implied "
-                       f"vol from the all-expiries greeks fetch (one a minute).")
+        out.update(iv=None, cur=None, flows=dict(gamma=-gamma * pct, vanna=None, net=None, bigger=None))
+        out["read"] = (f"Waiting for a second implied-vol reading to pick the cell. Over {_span(px[2], minutes)} price is "
+                       f"{'up' if pct >= 0 else 'down'} {abs(pct):.2f}%; dealer gamma hedging of {_money(-gamma * pct)}.")
         return out
     div = iv[0] - iv[1]
     pdir, vdir = (1 if pct >= 0 else -1), (1 if div >= 0 else -1)
@@ -123,7 +128,7 @@ def gamma_vanna(gamma: float, vanna: float, prices: list[tuple[datetime, float]]
     # the dollar size of each hedge over the window: which flow is larger decides a "fight" cell
     gf, vf = -gamma * pct, -vanna * div
     out["flows"] = dict(gamma=gf, vanna=vf, net=gf + vf, bigger="gamma" if abs(gf) >= abs(vf) else "vanna")
-    lead = (f"Over the last {px[2]:.0f} minutes price is {'up' if pdir > 0 else 'down'} {abs(pct):.2f}% and ATM implied vol "
+    lead = (f"Over {_span(min(px[2], iv[2]), minutes)} price is {'up' if pdir > 0 else 'down'} {abs(pct):.2f}% and ATM implied vol "
             f"{'up' if vdir > 0 else 'down'} {abs(div):.2f} points: {cur['label']}. ")
     size = (f"That implies dealer gamma hedging of {_money(gf)} and vanna hedging of {_money(vf)} (net {_money(gf + vf)}, "
             f"{'buying' if gf + vf >= 0 else 'selling'}); the {out['flows']['bigger']} flow is larger.")

@@ -90,6 +90,27 @@ From the terminal:
 Correlations of overlapping windows overstate how significant they are. Treat the `--corr` table as a first look and
 check any finding on separate days (walk-forward).
 
+## ES price against the greeks (report)
+
+`scripts/greek_price_report.py` turns a recorded day (or range) into one self-contained HTML page:
+
+- ES per minute, shaded by the sign of net dealer gamma, with the gamma flip and vanna flip on the future.
+- A band with the gamma x vanna grid cell (version A).
+- One panel per greek total (gamma, gamma 0DTE only, vanna, charm, vega, delta, theta), blue above zero and red
+  below, switchable between level and change over 5 minutes.
+- ES realised vol, 1-minute move, range and return over the next 15 minutes in each sign regime and grid cell.
+- Lead-lag (greek level and 5-minute change against the ES return over the next 1, 5 and 15 minutes) and
+  cross-correlograms of 1-minute changes.
+
+Every number carries its sample size, and below 10 separate days the page says it is descriptive only.
+
+    python scripts/greek_price_report.py --day 2026-12-15 --open
+    python scripts/greek_price_report.py --day 2026-12-15 --to 2026-12-19 --root data/schwab/gex_cloud/rec
+    python scripts/greek_price_report.py --demo        # SYNTHETIC data, to see the layout
+
+The numbers live in `quant.live.greek_price` (`frame`, `lead_lag`, `regime_stats`, `cell_stats`, `cross_corr`).
+Reports go to `data/schwab/gex/reports/`.
+
 ## Disk use
 
 These numbers come from a synthetic 0DTE chain (600 listed strikes, 5% band, one snapshot every 0.6 s, all-expiries

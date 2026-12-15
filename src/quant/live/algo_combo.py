@@ -107,9 +107,11 @@ def schedule_pnl(paths: dict, plan: list[tuple[int, int, str]], costs: Costs = C
                 contracts_traded=int(traded.sum()), max_dd_usd=round(min(dd, 0.0), 2), equity=eq)
 
 
-def best_schedules(paths: dict, grids=(15, 30, 60), max_switches: int = 5, costs: Costs = Costs()) -> pd.DataFrame:
+def best_schedules(paths: dict, grids=(15, 30, 60), max_switches: int = 5, costs: Costs = Costs(),
+                   bounds: list[int] | None = None) -> pd.DataFrame:
     """For each window size and each cap on handovers (0..max_switches), the schedule with the highest net PnL.
-    Dynamic programming over (window, model, handovers used). Returns one row per (grid, cap) with the plan."""
+    Dynamic programming over (window, model, handovers used). Returns one row per (grid, cap) with the plan.
+    `bounds`: switch only at these minutes instead of a clock grid (e.g. the greek signals); grid_min is then 0."""
     ids = list(paths)
     K = len(ids)
     unit = _unit(costs) * costs.contracts
@@ -117,8 +119,9 @@ def best_schedules(paths: dict, grids=(15, 30, 60), max_switches: int = 5, costs
     I = np.stack([paths[m].inc for m in ids]) * POINT * costs.contracts
     F = np.stack([paths[m].fills for m in ids])        # K x 391
     rows = []
-    for g in grids:
-        bounds = list(range(0, SESSION_MIN, g)) + [SESSION_MIN]
+    sets = [(0, sorted({0, SESSION_MIN} | {int(x) for x in bounds if 0 < x < SESSION_MIN}))] if bounds is not None else \
+        [(g, list(range(0, SESSION_MIN, g)) + [SESSION_MIN]) for g in grids]
+    for g, bounds in sets:
         W = len(bounds) - 1
         # value of model k over window w, its own fills strictly inside the window
         val = np.stack([I[:, a:z].sum(1) - F[:, a + 1:z].sum(1) * unit for a, z in zip(bounds[:-1], bounds[1:])], 1)
@@ -211,3 +214,164 @@ def plan_from_text(text: str) -> list[tuple[int, int, str]]:
         mins = lambda s: (int(s[:2]) * 60 + int(s[3:])) - (9 * 60 + 30)  # noqa: E731
         out.append((mins(a), mins(z), m))
     return out
+
+
+# ------------------------------------------------------------------ swap decisions at greek signals
+
+SIGNAL_GREEKS = ("gamma", "vega", "delta", "vanna", "charm")
+
+
+def greek_signals(greeks: pd.DataFrame | None, day: str, z: float = 2.0, roc: int = 5, window: int = 60,
+                  min_obs: int = 20) -> pd.DataFrame:
+    """Sharp moves in the greeks: the 5-minute change of each greek, as a z-score against its own last `window`
+    minutes of 5-minute changes (only past values, at least `min_obs`). A signal fires on the minute |z| first reaches
+    `z` (not again until it drops back under). Columns: k (decision minute: the signal is known at the end of minute
+    k-1, so a swap trades at the open of minute k), time, greek, z, dir (+1 rising, -1 falling).
+    On 12-14 gamma, vega and vanna moved with ES (correlation ~0.86 with its past 5 min), so dir +1 mostly means ES
+    has just rallied."""
+    cols = ["k", "time", "greek", "z", "dir"]
+    if greeks is None or not len(greeks):
+        return pd.DataFrame(columns=cols)
+    t0 = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=9, minutes=30)
+    g = greeks.sort_index()
+    g = g[(g.index > t0) & (g.index <= t0 + pd.Timedelta(minutes=SESSION_MIN))]
+    rows = []
+    for c in SIGNAL_GREEKS:
+        if c not in g or not g[c].notna().any():
+            continue
+        x = pd.to_numeric(g[c], errors="coerce")
+        d = x.diff(roc)
+        sd = d.rolling(window, min_periods=min_obs).std().shift(1)
+        zz = d / sd.where(sd > 0)
+        hit = zz.abs() >= z
+        onset = hit & ~hit.shift(1, fill_value=False)
+        for t, v in zz[onset].items():
+            k = _minute(t, t0)
+            if 0 < k < SESSION_MIN:
+                rows.append(dict(k=k, time=f"{t:%H:%M}", greek=c, z=round(float(v), 2), dir=1 if v > 0 else -1))
+    return pd.DataFrame(rows, columns=cols).sort_values(["k", "greek"], ignore_index=True)
+
+
+def _trades_of(p: Path) -> list[tuple[int, int, int]]:
+    """(start, end, direction) of each position stretch of a path."""
+    out, k = [], 0
+    pos = p.pos
+    while k < SESSION_MIN:
+        if pos[k] == 0:
+            k += 1
+            continue
+        a, d = k, pos[k]
+        while k < SESSION_MIN and pos[k] == d and (k == a or p.fills[k] == 0):
+            k += 1
+        out.append((a, k, int(d)))
+    return out
+
+
+def _span_value(p: Path, a: int, z: int, prev_pos: float, unit: float, mult: float) -> float:
+    """$ of holding path p over minutes a..z-1 after taking over from a position prev_pos at a, and flattening at z."""
+    inc = p.inc[a:z].sum() * POINT * mult
+    traded = abs(p.pos[a] - prev_pos) + p.fills[a + 1:z].sum() + (abs(p.pos[z - 1]) if z <= SESSION_MIN else 0)
+    return inc - traded * unit
+
+
+def running_pnl(p: Path, k: int, unit: float, mult: float) -> float:
+    """A model's PnL from the open to the start of minute k (prices and fills known by then)."""
+    return float(p.inc[:k].sum() * POINT * mult - p.fills[:k].sum() * unit)
+
+
+def swap_table(paths: dict, base_ids: list[str], signals: pd.DataFrame, costs: Costs = Costs()) -> pd.DataFrame:
+    """Every open trade of every base model, at every greek signal that fires while it is open: what keeping it to its
+    own exit made, against going flat and against swapping to each other model for the same stretch (the other
+    model's position is taken over at the signal minute's open and flattened when the base trade would have exited).
+    Rows: model, trade, signal, keep $, flat $, best swap (model, $), leader swap (the model with the best PnL so far
+    that day, a choice you could make live) $, and whether the signal went against the open trade."""
+    unit = _unit(costs) * costs.contracts
+    mult = costs.contracts
+    others = [m for m in paths if m != FLAT]
+    rows = []
+    for mid in base_ids:
+        if mid not in paths:
+            continue
+        p = paths[mid]
+        for n, (a, z, d) in enumerate(_trades_of(p), start=1):
+            for s in signals[(signals.k > a) & (signals.k < z)].itertuples():
+                k = s.k
+                keep = p.inc[k:z].sum() * POINT * mult - unit         # hold to the trade's own exit
+                flat = -unit                                       # close now
+                alts = {m: _span_value(paths[m], k, z, d, unit, mult) for m in others if m != mid}
+                best_m = max(alts, key=alts.get) if alts else ""
+                lead_pool = [m for m in others if m != mid and paths[m].pos[k] == s.dir]
+                lead = max(lead_pool, key=lambda m: running_pnl(paths[m], k, unit, mult)) if lead_pool else FLAT
+                alts[FLAT] = flat
+                rows.append(dict(model_id=mid, trade_no=n, side="short" if d < 0 else "long", trade_start=hhmm(a),
+                                 trade_end=hhmm(z), signal_time=s.time, greek=s.greek, z=s.z,
+                                 signal_vs_trade="against" if s.dir != d else "with",
+                                 keep_usd=round(keep, 2), flat_usd=round(flat, 2),
+                                 best_swap_model=best_m, best_swap_usd=round(alts.get(best_m, np.nan), 2),
+                                 leader_model=lead, leader_swap_usd=round(alts.get(lead, np.nan), 2)))
+    t = pd.DataFrame(rows)
+    if len(t):
+        t["gain_flat_usd"] = (t.flat_usd - t.keep_usd).round(2)
+        t["gain_best_swap_usd"] = (t.best_swap_usd - t.keep_usd).round(2)
+        t["gain_leader_usd"] = (t.leader_swap_usd - t.keep_usd).round(2)
+    return t
+
+
+def swap_summary(t: pd.DataFrame) -> pd.DataFrame:
+    """Per greek and signal direction against / with the open trade: how often, and the average $ gained by going
+    flat, by swapping to the day's leader, and (hindsight) by the best swap, against keeping the trade."""
+    if t.empty:
+        return pd.DataFrame()
+    g = t.groupby(["greek", "signal_vs_trade"])
+    return pd.DataFrame({
+        "signals_in_open_trades": g.size(),
+        "share_flat_beat_keep": g.gain_flat_usd.apply(lambda x: round(float((x > 0).mean()), 3)),
+        "mean_gain_flat_usd": g.gain_flat_usd.mean().round(2),
+        "share_leader_beat_keep": g.gain_leader_usd.apply(lambda x: round(float((x > 0).mean()), 3)),
+        "mean_gain_leader_usd": g.gain_leader_usd.mean().round(2),
+        "mean_gain_best_swap_usd_hindsight": g.gain_best_swap_usd.mean().round(2)}).reset_index()
+
+
+def run_policy(paths: dict, base: str, signals: pd.DataFrame, policy: str, pool: list[str], greeks_used=None,
+               costs: Costs = Costs()) -> list[tuple[int, int, str]]:
+    """A swap rule you could run live, as a plan. Start on `base`; at each greek signal (of `greeks_used`), with only
+    what is known at that minute:
+      keep      never swap (the base model alone);
+      flat      a signal against the open position -> go flat; the next signal with the base model's position -> back;
+      leader    a signal against the open position -> swap to the model of `pool` with the best PnL so far today
+                among those already positioned with the signal (none -> flat); otherwise stay;
+      majority  -> the majority position of `pool` at that minute; if the current model disagrees, swap to the
+                pool's leader holding that position (flat when the majority is flat).
+    """
+    unit = _unit(costs) * costs.contracts
+    cur, plan_start, plan = base, 0, []
+    sig = signals if greeks_used is None else signals[signals.greek.isin(greeks_used)]
+    if policy == "keep":
+        return [(0, SESSION_MIN, base)]
+    for k, grp in sig.groupby("k"):
+        d = int(np.sign(grp.dir.sum())) or int(grp.dir.iloc[0])
+        pos = paths[cur].pos[k - 1] if cur != FLAT else 0
+        new = cur
+        if policy == "flat":
+            if cur != FLAT and pos != 0 and pos != d:
+                new = FLAT
+            elif cur == FLAT and paths[base].pos[k] in (d, 0):
+                new = base
+        elif policy in ("leader", "majority"):
+            if policy == "majority":
+                tot = sum(paths[m].pos[k] for m in pool)
+                want = int(np.sign(tot))
+            else:
+                want = d if (pos != d) else pos
+            if policy == "leader" and pos == d:
+                want = pos
+            if (paths[cur].pos[k] if cur != FLAT else 0) != want:
+                cand = [m for m in pool if paths[m].pos[k] == want and m != cur]
+                new = max(cand, key=lambda m: running_pnl(paths[m], k, unit, costs.contracts)) if (cand and want != 0) else FLAT
+        else:
+            raise ValueError(policy)
+        if new != cur:
+            plan.append((plan_start, k, cur))
+            cur, plan_start = new, k
+    plan.append((plan_start, SESSION_MIN, cur))
+    return plan

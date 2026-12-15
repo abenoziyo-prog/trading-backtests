@@ -66,3 +66,50 @@ def test_plan_text_round_trip_and_matrix_diagonal():
     pnl, when = ac.handoff_matrix(paths, ids, grid=60)
     for m in ids:
         assert when.loc[m, m] == "alone" and abs(pnl.loc[m, m] - ac.schedule_pnl(paths, [(0, 390, m)])["net_usd"]) < 1e-6
+
+
+def setup_greeks():
+    res, paths = setup()
+    b = am.synthetic_day(DAY)
+    return res, paths, am.synthetic_greeks(b, DAY)
+
+
+def test_greek_signals_fire_once_per_crossing_and_only_use_the_past():
+    _, _, g = setup_greeks()
+    s = ac.greek_signals(g, DAY, z=2.0)
+    assert len(s) and set(s.dir) <= {-1, 1} and (s.z.abs() >= 2.0).all()
+    # cutting the greeks after a time does not change the earlier signals
+    cut = g[g.index <= g.index[150]]
+    s2 = ac.greek_signals(cut, DAY, z=2.0)
+    early = s[s.k <= s2.k.max()] if len(s2) else s.iloc[0:0]
+    assert early.reset_index(drop=True).equals(s2.reset_index(drop=True))
+
+
+def test_swap_table_keep_matches_the_rest_of_the_trade():
+    res, paths, g = setup_greeks()
+    s = ac.greek_signals(g, DAY, z=1.5)
+    base = res.model_id.iloc[0]
+    t = ac.swap_table(paths, [base], s)
+    assert len(t)
+    c = am.Costs()
+    unit = c.slip_pts * am.POINT + c.commission
+    p = paths[base]
+    for r in t.head(5).itertuples():
+        a, z, d = ac._trades_of(p)[r.trade_no - 1]
+        k = s[s.time == r.signal_time].k.iloc[0]
+        assert abs(r.keep_usd - (p.inc[k:z].sum() * am.POINT - unit)) < 0.01
+        assert r.best_swap_usd >= r.flat_usd - 1e-9            # flat is one of the swaps
+    assert {"mean_gain_flat_usd", "mean_gain_leader_usd"} <= set(ac.swap_summary(t).columns)
+
+
+def test_policies_keep_equals_base_and_plans_cover_the_day():
+    res, paths, g = setup_greeks()
+    s = ac.greek_signals(g, DAY, z=2.0)
+    base = res.model_id.iloc[0]
+    pool = [m for m in paths if m != ac.FLAT]
+    assert ac.run_policy(paths, base, s, "keep", pool) == [(0, 390, base)]
+    for rule in ("flat", "leader", "majority"):
+        plan = ac.run_policy(paths, base, s, rule, pool)
+        assert plan[0][0] == 0 and plan[-1][1] == 390
+        assert all(plan[i][1] == plan[i + 1][0] for i in range(len(plan) - 1))
+        assert all(m in paths for _, _, m in plan)

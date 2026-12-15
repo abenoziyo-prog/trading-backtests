@@ -19,6 +19,11 @@ Writes to reports/algo/<day>/ (or --out):
                    SCHEDULES; HANDOVER MATRIX (model A, then model B at the best 15-min mark, top 12, with the
                    handover times); MODEL TYPES
   schedules.csv    the nested schedules, so --replay re-runs them on another day
+  With greeks (--root), also: GREEK SIGNALS (sharp 5-min greek moves, z >= 2 vs the last hour); SWAP SUMMARY and
+  SWAP DECISIONS PER OPEN TRADE (at each signal inside an open trade: keep vs flat vs swap to another model, to the
+  trade's exit); SWAP RULES (live-usable: flat / swap to the day's leading model / follow the majority, per greek
+  and z threshold, from the top 10 models) and SWAP CEILING (best swaps with hindsight, switching only at signals).
+  swap_rules.csv   so --replay re-runs the swap rules on another day
   models.csv, top_models.csv, families.csv, trades.csv   the raw tables
 
 Model types: swing (stop-and-reverse on the MA crosses: short, flip long, re-short), stack_vwap, regime_cross,
@@ -163,6 +168,75 @@ def nested_sections(bars, day, res, trades, cands, costs, account, target, repla
     sections.append(("HANDOVER MATRIX, TIME OF THE HANDOVER (ET)", tm))
     keep = sch[["grid_min", "max_handovers", "handovers", "schedule", "net_usd", "max_dd_usd", "contracts_traded"]]
     return sections, keep
+
+
+SWAP_BASES = 10            # top distinct models that the swap rules start from
+SWAP_TABLE_BASES = 5       # models whose open trades are listed signal by signal
+SWAP_Z = (2.0, 2.5, 3.0)
+SWAP_GREEKS = {"all": None, "gamma": ["gamma"], "vega": ["vega"], "delta": ["delta"], "vanna": ["vanna"],
+               "gamma+vega": ["gamma", "vega"]}
+
+
+def swap_sections(bars, day, res, trades, cands, greeks, costs, account, replay_rules=None):
+    """Swap decisions at greek signals: the signals, every open trade's keep / flat / swap outcomes, the live-usable
+    swap rules, and the hindsight ceiling. In a replay, the pick day's rules are re-run unchanged."""
+    tfs = {r.model_id: int(str(r.timeframe).rstrip("m")) for r in res.itertuples()}
+    paths = combo.model_paths(bars, day, trades[trades.model_id.isin(cands.model_id)], tfs, costs)
+    for m in cands.model_id:
+        paths.setdefault(m, paths[combo.FLAT])
+    pool = [m for m in cands.model_id if m in paths]
+    pct = lambda usd: round(usd / account * 100, 2)  # noqa: E731
+    sigs = {z: combo.greek_signals(greeks, day, z=z) for z in SWAP_Z}
+    sections, rules_out = [], pd.DataFrame()
+
+    def rule_rows(specs):
+        rows = []
+        for base, rule, gname, z in specs:
+            if base not in paths:
+                continue
+            plan = combo.run_policy(paths, base, sigs[z], rule, pool, SWAP_GREEKS[gname], costs)
+            x = combo.schedule_pnl(paths, plan, costs)
+            alone = combo.schedule_pnl(paths, [(0, combo.SESSION_MIN, base)], costs)["net_usd"]
+            rows.append(dict(base_model=base, rule=rule, greeks=gname, z=z, swaps=len(plan) - 1,
+                             net_usd=x["net_usd"], max_dd_usd=x["max_dd_usd"], base_alone_usd=alone,
+                             gain_vs_base_usd=round(x["net_usd"] - alone, 2), schedule=combo.plan_text(plan)))
+        return pd.DataFrame(rows)
+
+    if replay_rules is not None:
+        r = rule_rows([(x.base_model, x.rule, x.greeks, float(x.z)) for x in replay_rules.itertuples()])
+        if len(r):
+            r = r.merge(replay_rules[["base_model", "rule", "greeks", "z", "net_usd"]].rename(
+                columns={"net_usd": "picked_day_net_usd"}), on=["base_model", "rule", "greeks", "z"], how="left")
+        sections.append(("SWAP RULES REPLAYED: the pick day's swap rules, unchanged, on this day", r))
+        return sections, rules_out
+
+    s2 = sigs[2.0]
+    sections.append(("GREEK SIGNALS: a greek's 5-min change at least 2 standard deviations of its last hour "
+                     "(z); dir +1 rising, -1 falling", s2.rename(columns={"k": "minute"})))
+    bases = list(cands.model_id.head(SWAP_BASES))
+    t = combo.swap_table(paths, bases[:SWAP_TABLE_BASES], s2, costs)
+    if len(t):
+        sections.append(("SWAP SUMMARY: at signals inside open trades, keep the trade vs go flat vs swap to the day's "
+                         "leading model (live-usable) vs the best swap (hindsight), mean $ gain over keeping",
+                         combo.swap_summary(t)))
+        sections.append(("SWAP DECISIONS PER OPEN TRADE (top 5 models): at each signal, $ to the trade's exit if kept, "
+                         "if closed, if swapped", t))
+    specs = [(b, "keep", "all", 2.0) for b in bases] + [
+        (b, rule, gname, z) for b in bases for rule in ("flat", "leader", "majority") for gname in SWAP_GREEKS
+        for z in SWAP_Z]
+    rr = rule_rows(specs).sort_values(["net_usd", "max_dd_usd"], ascending=[False, False], ignore_index=True)
+    rr["pnl_per_dd"] = (rr.net_usd / rr.max_dd_usd.abs().replace(0, np.nan)).round(1)
+    rr["return_pct"] = rr.net_usd.map(pct)
+    sections.append(("SWAP RULES (usable live: decided only on what is known at the signal); ranked by net PnL; "
+                     "keep = the base model alone", rr.head(60)))
+    rules_out = rr
+    ceil = combo.best_schedules(paths, bounds=list(s2.k), max_switches=5, costs=costs)
+    if len(ceil):
+        ceil["schedule"] = ceil.plan.map(combo.plan_text)
+        sections.append(("SWAP CEILING (hindsight): the best possible swaps if you may switch only at the greek "
+                         "signals", ceil[["max_handovers", "handovers", "schedule", "net_usd", "max_dd_usd",
+                                          "contracts_traded"]]))
+    return sections, rules_out
 
 
 def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame, res: pd.DataFrame,
@@ -343,6 +417,15 @@ def main(argv=None) -> int:
             extra, sch = nested_sections(bars, a.day, res, trades, cands, costs, a.account, target, plans)
             if len(sch):
                 sch.to_csv(out / "schedules.csv", index=False)
+        if greeks is not None:
+            rf = Path(a.replay).parent / "swap_rules.csv" if a.replay else None
+            rules = pd.read_csv(rf) if rf is not None and rf.exists() else None
+            if not a.replay or rules is not None:
+                print("swap decisions at greek signals ...")
+                sx, rules_out = swap_sections(bars, a.day, res, trades, cands, greeks, costs, a.account, rules)
+                extra += sx
+                if len(rules_out):
+                    rules_out.to_csv(out / "swap_rules.csv", index=False)
     listed = write_sheet(sheet, a.day, a.account, costs, bench, res, fam, trades, hind, hind_tr, regimes, extra=extra)
     pd.concat([listed, res[res.model_id.isin(cands.model_id)]]).drop_duplicates("model_id").to_csv(
         out / "top_models.csv", index=False)

@@ -125,3 +125,34 @@ def test_script_demo_writes_the_csvs(tmp_path):
         assert (tmp_path / f).exists()
     m = pd.read_csv(tmp_path / "models.csv")
     assert m.model_id.iloc[0].startswith("BENCH")
+
+
+def test_sheet_csv_has_sections_pnl_and_top_10_trades(tmp_path):
+    import csv
+    spec = importlib.util.spec_from_file_location("algo_sweep", ROOT / "scripts" / "algo_sweep.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    orig = am.grid
+    am.grid = lambda *a, **k: orig(("none",))[:300]
+    try:
+        assert mod.main(["--demo", "--out", str(tmp_path), "--account", "25000"]) == 0
+    finally:
+        am.grid = orig
+    rows = list(csv.reader(open(tmp_path / "algo_2026-12-14.csv")))
+    titles = [r[0] for i, r in enumerate(rows) if r and (i == 0 or not rows[i - 1])]
+    assert titles[0] == "SUMMARY" and any(x.startswith("TOP 10 TRADES") for x in titles)
+    assert any(x.startswith("TOP MODELS") for x in titles) and "TRADES OF THE TOP MODELS" in titles
+    i = next(i for i, r in enumerate(rows) if r and r[0].startswith("TOP 10 TRADES"))
+    head = rows[i + 1]
+    assert "PnL $" in head and "PnL % of account" in head
+    body = []
+    for r in rows[i + 2:]:
+        if not r:
+            break
+        body.append(r)
+    assert 0 < len(body) <= 10
+    pnl = [float(r[head.index("PnL $")]) for r in body]
+    assert pnl == sorted(pnl, reverse=True)
+    assert np.isclose(float(body[0][head.index("PnL % of account")]), pnl[0] / 25000 * 100, atol=1e-3)
+    t = pd.read_csv(tmp_path / "trades.csv")
+    assert {"pnl_usd", "pnl_pct", "balance_usd"} <= set(t.columns)

@@ -52,10 +52,13 @@ MA_SETS = ((9, 21, 50), (5, 13, 34), (8, 21, 55), (3, 8, 21), (5, 10, 20), (9, 2
 class Costs:
     slip_pts: float = TICK          # per market fill
     commission: float = 2.50        # $ per side per contract
+    contracts: int = 1
 
     @property
     def label(self) -> str:
-        return f"slip {self.slip_pts:g} pt/fill, ${self.commission:.2f}/side, ES ${POINT:.0f}/pt, 1 contract"
+        n = self.contracts
+        return (f"slippage {self.slip_pts:g} pt per fill; commission ${self.commission:.2f} per side per contract; "
+                f"ES ${POINT:.0f} per point; {n} contract{'s' if n != 1 else ''}")
 
 
 @dataclass
@@ -277,7 +280,7 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
         px_eff = px - pos * (costs.slip_pts if slip else 0.0)     # a short buys back higher, a long sells lower
         pts = pos * (px_eff - entry_px)
         trades.append(dict(side="short" if pos < 0 else "long", entry_t=entry_t, entry=entry_px, exit_t=t[i],
-                           exit=px_eff, why=why, pts=pts, usd=pts * POINT - 2 * costs.commission))
+                           exit=px_eff, why=why, pts=pts, usd=(pts * POINT - 2 * costs.commission) * costs.contracts))
         pos = 0
 
     for i in range(n):
@@ -318,6 +321,44 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
                 pend_entry = d
                 break
     return trades
+
+
+def describe(m: Model) -> str:
+    """The model's rules in plain words (for the spreadsheet)."""
+    ma = m.ma.upper()
+    f, mi, sl = m.lens
+    stack = f"{ma} {f} < {mi} < {sl}"
+    side = "Short only" if m.side == "short" else "Short and long (long = mirror image)"
+    exits = {"bull_stack": f"{ma} {f} > {mi} > {sl} (full bullish stack)", "fast_mid": f"{ma} {f} closes back above {ma} {mi}",
+             "vwap": "a close back above VWAP", "slow": f"a close above {ma} {sl}", "none": ""}
+    tp = f"take profit at VWAP - {m.tp_sd:g} SD" if m.tp_sd is not None else ""
+    stop = {"none": "no stop", "vwap": "stop just above VWAP", "or_high": "stop at the opening-range high",
+            "or_mid": "stop at the opening-range middle"}.get(m.stop, f"stop {m.stop[4:]} pts" if m.stop.startswith("pts:") else m.stop)
+    if m.family == "stack_vwap":
+        entry = f"Short when {stack} and close below VWAP" + ("" if m.reentry else " (only when it first turns true)")
+        out = [entry, f"exit on {exits[m.exit]}"]
+    elif m.family == "regime_cross":
+        entry = (f"When {ma} {f}/{mi}/{sl} and price are all below VWAP, short {'every' if m.reentry else 'the first'} "
+                 f"{ma} {f} cross under {ma} {mi}")
+        out = [entry, f"exit on {exits[m.exit]} or a close above VWAP"]
+    elif m.family == "pullback":
+        lvl = {"fast": f"{ma} {f}", "mid": f"{ma} {mi}", "sd1": "VWAP - 1 SD"}[m.level]
+        out = [f"When {stack} and price is below VWAP, short a bar that rallies into {lvl} and closes back under it"]
+        if m.exit != "none":
+            out.append(f"exit on {exits[m.exit]}")
+    elif m.family == "band_break":
+        out = [f"Short a close under VWAP - {m.k:g} SD", "exit on a close back above VWAP"]
+    elif m.family == "orb_vwap":
+        out = [f"Short a close under the first {m.k:g}-minute range low while below VWAP"]
+    else:
+        out = [m.family]
+    out += [x for x in (tp, stop) if x]
+    if m.greek == "gamma_neg":
+        out.append("only when net dealer gamma is negative")
+    elif m.greek == "cell_amplify":
+        out.append("only when the gamma x vanna grid says amplify")
+    out.append(f"{m.tf}-min bars; {side}; flat by 16:00")
+    return "; ".join(out)
 
 
 def summarize(trades: list[dict]) -> dict:
@@ -372,11 +413,12 @@ def benchmarks(bars1: pd.DataFrame, day: str, costs: Costs = Costs()) -> list[di
     hi = pre.high.max()
     lo = b.low.min()
     rt = 2 * costs.commission + 2 * costs.slip_pts * POINT
+    n = costs.contracts
     return [dict(model_id="BENCH-open-close", family="benchmark", params="short 09:30 open, cover 16:00 close",
-                 trades=1, net_pts=round(o - c, 2), net_usd=round((o - c) * POINT - rt, 2)),
+                 trades=1, net_pts=round(o - c, 2), net_usd=round(((o - c) * POINT - rt) * n, 2)),
             dict(model_id="BENCH-hindsight", family="benchmark",
                  params=f"hindsight: short the high before the low ({pre.high.idxmax():%H:%M}), cover the low ({i_lo:%H:%M}); not tradable",
-                 trades=1, net_pts=round(hi - lo, 2), net_usd=round((hi - lo) * POINT, 2))]
+                 trades=1, net_pts=round(hi - lo, 2), net_usd=round((hi - lo) * POINT * n, 2))]
 
 
 def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, models: list[Model] | None = None,
@@ -398,7 +440,7 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
                          stop=m.stop, reentry=m.reentry if m.family in ("stack_vwap", "regime_cross") else "",
                          level=m.level if m.family == "pullback" else "",
                          entry_band=f"{m.k:g}sd" if m.family == "band_break" else (f"{m.k:g}min" if m.family == "orb_vwap" else ""),
-                         greek_filter=m.greek, params=m.params(), **summarize(tr)))
+                         greek_filter=m.greek, params=m.params(), description=describe(m), **summarize(tr)))
         for x in tr:
             all_trades.append(dict(model_id=mid, **x))
     res = pd.DataFrame(rows)

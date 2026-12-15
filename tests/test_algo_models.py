@@ -141,7 +141,7 @@ def test_sheet_csv_has_sections_pnl_and_top_10_trades(tmp_path):
     rows = list(csv.reader(open(tmp_path / "algo_2026-12-14.csv")))
     titles = [r[0] for i, r in enumerate(rows) if r and (i == 0 or not rows[i - 1])]
     assert titles[0] == "SUMMARY" and any(x.startswith("TOP 10 TRADES") for x in titles)
-    for want in ("HINDSIGHT TARGET", "TOP 20 MODELS", "BEST MODEL OF EACH TYPE", "TRADES OF THE MODELS ABOVE",
+    for want in ("NESTED MODELS", "HANDOVER MATRIX, NET", "MODELS USED IN THE SCHEDULES", "HINDSIGHT TARGET", "TOP 20 MODELS", "BEST MODEL OF EACH TYPE", "TRADES OF THE MODELS ABOVE",
                  "GREEK FILTERS AND EXITS", "GREEK REGIMES"):
         assert any(x.startswith(want) for x in titles), want
     assert not any("Settings with this trade" in r for r in rows)
@@ -237,3 +237,5 @@ def test_replay_reruns_the_same_settings_with_their_ids(tmp_path):
     assert (m.spec.isin(picked.spec)).all() and m.picked_day_net_usd.notna().all()
     for s_ in picked.spec:
         assert am.spec_of(am.from_spec(s_)) == s_
+    sheet = open(tmp_path / "b" / "algo_2026-12-15.csv").read()
+    assert "NESTED MODELS REPLAYED" in sheet

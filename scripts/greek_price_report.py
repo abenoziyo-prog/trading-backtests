@@ -67,7 +67,7 @@ def chart_data(f: pd.DataFrame) -> dict:
     keys = gp.greek_keys(f)
     clean = lambda s: [None if not np.isfinite(x) else round(float(x), 4) for x in s.astype(float)]   # noqa: E731
     return dict(
-        t=f.t_ny.dt.strftime("%H:%M").tolist(), day=f.day.tolist(), es=clean(f.es), hi=clean(f.es_hi), lo=clean(f.es_lo),
+        t=f.t_ny.dt.strftime("%H:%M").tolist(), day=f.day.tolist(), src=[x == "1min archive" for x in f.get("es_src", pd.Series([""] * len(f)))], es=clean(f.es), hi=clean(f.es_hi), lo=clean(f.es_lo),
         gflip=clean(f.gamma_flip.fillna(f.gamma_flip_0dte)), vflip=clean(f.vanna_flip), iv=clean(f.atm_iv),
         lines=[dict(key=k, label=lab, vals=clean(f[k])) for k, lab in (("vwap", "VWAP 09:30"), ("vwap_eth", "VWAP Globex"))
                if k in f and f[k].notna().any()]
@@ -182,7 +182,9 @@ def render(f: pd.DataFrame, meta: dict, h: int = 15) -> str:
         "%%META%%", html.escape(f"{meta['symbol']} options, greeks from {f.greeks_src.iloc[0]}, {len(f):,} minutes, {days} day(s), "
                                 f"VWAP {'from the 1-minute archive' if (f.vwap_src != 'none').any() else 'not available (no 1-minute ES archive with volume for these days)'}, "
                                 f"WMAs of {f.wma_src.iloc[0]}, "
-                                f"made {meta['made']}")).replace(
+                                + (f"ES price only (no greeks) from the 1-minute archive for {(f.es_src == '1min archive').sum():,} minutes the recorder missed, "
+                                   if (f.es_src == "1min archive").any() else "")
+                                + f"made {meta['made']}")).replace(
         "%%DATA%%", data.replace("</", "<\\/")).replace("%%REGIME%%", regime_table(rs, h)).replace("%%CELLS%%", cell_table(cs, h)).replace(
         "%%LEADLAG%%", lead_lag_table(ll)).replace("%%CC%%", ccs).replace("%%H%%", str(h)).replace(
         "%%CHG%%", str(gp.CHANGE)).replace("%%MINDAYS%%", str(gp.MIN_DAYS))
@@ -379,7 +381,7 @@ function show(i,px,py){
   if(color){const s=document.createElement('i');s.className='key';s.style.borderTopColor=color;if(dash)s.style.borderTopStyle=dash;a.appendChild(s)}
   a.appendChild(document.createTextNode(k));const b=document.createElement('b');b.textContent=v;r.append(a,b);tip.appendChild(r)};
  const h=document.createElement('div');h.style.fontWeight='600';h.style.marginBottom='4px';h.textContent=`${D.day[i]} ${D.t[i]} ET`;tip.appendChild(h);
- row('ES',D.es[i]==null?'–':D.es[i].toFixed(2),css('--price'));
+ row('ES'+(D.src&&D.src[i]?' (1-min bar, no greeks recorded)':''),D.es[i]==null?'–':D.es[i].toFixed(2),css('--price'));
  for(const L of D.lines)row(L.label,L.vals[i]==null?'–':L.vals[i].toFixed(2),css(LS[L.key].c),LS[L.key].d?'dashed':null);
  row('Gamma flip',D.gflip[i]==null?'–':D.gflip[i].toFixed(2),css('--gflip'),'dashed');
  row('Vanna flip',D.vflip[i]==null?'–':D.vflip[i].toFixed(2),css('--vflip'),'dotted');

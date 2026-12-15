@@ -7,7 +7,8 @@
     python scripts/greek_price_report.py --list                                 # which days are recorded
 
 What is in the report (quant.live.greek_price does the numbers):
-  1. ES price per minute, shaded blue where net dealer gamma is positive and red where negative, with the gamma
+  1. ES price per minute with session VWAP (from 09:30, needs the 1-minute archive's volume: run
+     bots/schwab_archiver.py first) and EMA 9 / 21 / 50 of 1-minute closes, shaded blue where net dealer gamma is positive and red where negative, with the gamma
      flip and the vanna flip drawn on the future's price.
   2. A band with the gamma x vanna grid cell (the map's fast version): green-blue = both hedges lean against the
      move (damp), pink = both push with it (amplify), yellow = they fight. Faded = the move is under the flat line.
@@ -68,6 +69,8 @@ def chart_data(f: pd.DataFrame) -> dict:
     return dict(
         t=f.t_ny.dt.strftime("%H:%M").tolist(), day=f.day.tolist(), es=clean(f.es), hi=clean(f.es_hi), lo=clean(f.es_lo),
         gflip=clean(f.gamma_flip.fillna(f.gamma_flip_0dte)), vflip=clean(f.vanna_flip), iv=clean(f.atm_iv),
+        lines=[dict(key="vwap", label="VWAP", vals=clean(f.vwap))] * bool(f.get("vwap", pd.Series(dtype=float)).notna().any())
+              + [dict(key=c, label=f"EMA {c[4:]}", vals=clean(f[c])) for c in f.columns if c.startswith("ema_") and c != "ema_src"],
         cell=[c if isinstance(c, str) else None for c in f.get("cell", pd.Series([None] * len(f)))],
         kind=[k if isinstance(k, str) else None for k in f.get("cell_kind", pd.Series([None] * len(f)))],
         weak=[bool(w) if isinstance(w, (bool, np.bool_)) else False for w in f.get("cell_weak", pd.Series([False] * len(f)))],
@@ -176,6 +179,8 @@ def render(f: pd.DataFrame, meta: dict, h: int = 15) -> str:
     title = f"ES price vs dealer greeks · {meta['range']}"
     return TEMPLATE.replace("%%TITLE%%", html.escape(title)).replace("%%BANNER%%", banner + small).replace(
         "%%META%%", html.escape(f"{meta['symbol']} options, greeks from {f.greeks_src.iloc[0]}, {len(f):,} minutes, {days} day(s), "
+                                f"VWAP {'from the 1-minute archive' if (f.vwap_src != 'none').any() else 'not available (no 1-minute ES archive with volume for these days)'}, "
+                                f"EMAs of {f.ema_src.iloc[0]}, "
                                 f"made {meta['made']}")).replace(
         "%%DATA%%", data.replace("</", "<\\/")).replace("%%REGIME%%", regime_table(rs, h)).replace("%%CELLS%%", cell_table(cs, h)).replace(
         "%%LEADLAG%%", lead_lag_table(ll)).replace("%%CC%%", ccs).replace("%%H%%", str(h)).replace(
@@ -188,13 +193,13 @@ TEMPLATE = r"""<!DOCTYPE html>
 <style>
 .viz-root{color-scheme:light;--surface-1:#fff;--surface-2:#f6f6f6;--text-primary:#191919;--text-secondary:#666;--grid:#e6e6e6;
  --pos:#257de0;--neg:#ec4647;--pos-tint:rgba(37,125,224,.10);--neg-tint:rgba(236,70,71,.10);--price:#191919;
- --k-amplify:#3d3d3d;--k-damp:#c4c4c4;--k-fight:#878787;--k-other:#e6e6e6;--g-gamma:#f47230;--g-vanna:#00b894;--g-charm:#f2a600;--g-vega:#ee7fac;--g-delta:#008a17;--g-theta:#6a4ce2;--g-gamma_0dte:#7a7a7a;--vflip:#6a4ce2;--gflip:#191919;--banner:#fff6e0;--synth:#fde3e3}
+ --k-amplify:#3d3d3d;--k-damp:#c4c4c4;--k-fight:#878787;--k-other:#e6e6e6;--g-gamma:#f47230;--g-vanna:#00b894;--g-charm:#f2a600;--g-vega:#ee7fac;--g-delta:#008a17;--g-theta:#6a4ce2;--g-gamma_0dte:#7a7a7a;--l-vwap:#191919;--l-ema1:#a6a6a6;--l-ema2:#707070;--l-ema3:#3d3d3d;--vflip:#6a4ce2;--gflip:#191919;--banner:#fff6e0;--synth:#fde3e3}
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#222;
  --text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333;--pos:#338ced;--neg:#eb6263;--pos-tint:rgba(51,140,237,.16);--neg-tint:rgba(235,98,99,.16);
- --price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;--k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}}
+ --price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;--k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--l-vwap:#efefef;--l-ema1:#6a6a6a;--l-ema2:#9a9a9a;--l-ema3:#d0d0d0;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}}
 :root[data-theme="dark"] .viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#222;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333;
  --pos:#338ced;--neg:#eb6263;--pos-tint:rgba(51,140,237,.16);--neg-tint:rgba(235,98,99,.16);--price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;
- --k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}
+ --k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--l-vwap:#efefef;--l-ema1:#6a6a6a;--l-ema2:#9a9a9a;--l-ema3:#d0d0d0;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}
 body{margin:0}
 .viz-root{background:var(--surface-1);color:var(--text-primary);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px 24px 48px;min-height:100vh;box-sizing:border-box}
 h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:32px 0 6px}p{max-width:900px}
@@ -247,7 +252,7 @@ button.dl{font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--gr
  <button class="dl" id="dl">Download minute data (CSV)</button>
 </div>
 <div class="controls">
- <span class="lab">On the price chart:</span><div class="chips" id="chips" role="group" aria-label="Greeks drawn on the price chart"></div>
+ <span class="lab">On the price chart:</span><div class="chips" id="lchips" role="group" aria-label="Price lines"></div><div class="chips" id="chips" role="group" aria-label="Greeks drawn on the price chart"></div>
  <label class="lab">Shade by <select id="shade"></select></label>
 </div>
 <p class="note">Each greek line on the price chart is stretched to the chart's height so its shape and timing can be compared with ES. Its own scale is not shown: read values in the tooltip or the panels below. A thin tick on the right edge marks where each line's zero sits.</p>
@@ -286,6 +291,11 @@ for(const G of D.greeks){const b=document.createElement('button');b.setAttribute
  b.addEventListener('click',()=>{on.has(G.key)?on.delete(G.key):on.add(G.key);b.setAttribute('aria-pressed',on.has(G.key));draw()});chips.appendChild(b);
  const o=document.createElement('option');o.value=G.key;o.textContent=G.label;if(G.key===shadeKey)o.selected=true;sel.appendChild(o)}
 sel.addEventListener('change',()=>{shadeKey=sel.value;draw()});
+const LS={vwap:{c:'--l-vwap',w:2.2,d:'2 2'}};const ES_=[{c:'--l-ema1',w:1.4,d:''},{c:'--l-ema2',w:1.4,d:'9 3'},{c:'--l-ema3',w:1.8,d:''}];D.lines.filter(l=>l.key!=='vwap').forEach((l,i)=>LS[l.key]=ES_[Math.min(i,2)]);
+const lon=new Set(D.lines.map(l=>l.key));
+for(const L of D.lines){const b=document.createElement('button');b.setAttribute('aria-pressed','true');const k=document.createElement('i');
+ k.style.borderTopColor=`var(${LS[L.key].c})`;if(LS[L.key].d)k.style.borderTopStyle='dashed';b.append(k,document.createTextNode(L.label));
+ b.addEventListener('click',()=>{lon.has(L.key)?lon.delete(L.key):lon.add(L.key);b.setAttribute('aria-pressed',lon.has(L.key));draw()});document.getElementById('lchips').appendChild(b)}
 const css=n=>getComputedStyle(document.querySelector('.viz-root')).getPropertyValue(n).trim();
 const money=v=>{if(v==null)return'–';const a=Math.abs(v),s=v<0?'-':'';for(const[d,u]of[[1e12,'T'],[1e9,'B'],[1e6,'M'],[1e3,'K']])if(a>=d)return s+'$'+(a/d).toFixed(2)+u;return s+'$'+a.toFixed(0)};
 const NS='http://www.w3.org/2000/svg';
@@ -305,7 +315,7 @@ function draw(){
  const svg=mk('svg',{viewBox:`0 0 ${W} ${H}`,height:H,role:'img','aria-label':'ES price with dealer greek panels'});el.prepend(svg);
  const x=i=>ml+(N<2?0:i*(W-ml-mr)/(N-1)),half=N<2?4:(W-ml-mr)/(N-1)/2;
  // price panel
- let top=24;const pv=[...D.hi,...D.lo].filter(v=>v!=null);let lo=Math.min(...pv),hi=Math.max(...pv);const pad=(hi-lo)*.08||2;lo-=pad;hi+=pad;
+ let top=24;const pv=[...D.hi,...D.lo,...D.lines.filter(l=>lon.has(l.key)).flatMap(l=>l.vals)].filter(v=>v!=null);let lo=Math.min(...pv),hi=Math.max(...pv);const pad=(hi-lo)*.08||2;lo-=pad;hi+=pad;
  const yp=v=>top+PH*(1-(v-lo)/(hi-lo));
  const gk=D.greeks.find(g=>g.key===shadeKey);
  if(gk){const nm=gk.label.replace('Net ','net ')+(mode==='change'?' rising':'');document.getElementById('shpos').textContent=nm+(mode==='change'?'':' +');
@@ -323,12 +333,14 @@ function draw(){
   mk('path',{d:path(vals,x,yo),fill:'none',stroke:col,'stroke-width':1.6,'stroke-linejoin':'round',opacity:.95},g);
   if(a<0&&b>0)mk('line',{x1:W-mr,x2:W-mr+5,y1:yo(0),y2:yo(0),stroke:col,'stroke-width':2},svg);
   const l=lastOf(vals);if(l)ov.push({n:G.label.replace('Net ',''),y:yo(l[1]),v:l[1],c:col})}
+ for(const L of D.lines){if(!lon.has(L.key))continue;const st=LS[L.key];const at={d:path(L.vals,x,yp),fill:'none',stroke:css(st.c),'stroke-width':st.w,'stroke-linejoin':'round'};
+  if(st.d)at['stroke-dasharray']=st.d;mk('path',at,g);const l=lastOf(L.vals);if(l&&l[1]>=lo&&l[1]<=hi)ov.push({n:L.label,y:yp(l[1]),v:l[1],c:css(st.c),px:1})}
  mk('path',{d:path(D.es,x,yp),fill:'none',stroke:css('--surface-1'),'stroke-width':4,'stroke-linejoin':'round'},g);
  mk('path',{d:path(D.es,x,yp),fill:'none',stroke:css('--price'),'stroke-width':2,'stroke-linejoin':'round'},g);
- const ends=[['ES',D.es,'--price'],['Gamma flip',D.gflip,'--gflip'],['Vanna flip',D.vflip,'--vflip']].map(([n,a])=>{const l=lastOf(a);return l&&l[1]>=lo&&l[1]<=hi?{n,y:yp(l[1]),v:l[1]}:null}).filter(Boolean).concat(ov.map(o=>({n:o.n,y:o.y,v:o.v,c:o.c,g:1}))).sort((a,b)=>a.y-b.y);
+ const ends=[['ES',D.es,'--price'],['Gamma flip',D.gflip,'--gflip'],['Vanna flip',D.vflip,'--vflip']].map(([n,a])=>{const l=lastOf(a);return l&&l[1]>=lo&&l[1]<=hi?{n,y:yp(l[1]),v:l[1]}:null}).filter(Boolean).concat(ov.map(o=>({n:o.n,y:o.y,v:o.v,c:o.c,g:1,px:o.px}))).sort((a,b)=>a.y-b.y);
  for(let i=1;i<ends.length;i++)if(ends[i].y-ends[i-1].y<13)ends[i].y=ends[i-1].y+13;
  for(let i=ends.length-1;i>0;i--)if(ends[i].y>top+PH+6){ends[i].y=top+PH+6;for(let j=i;j>0;j--)if(ends[j].y-ends[j-1].y<13)ends[j-1].y=ends[j].y-13}
- for(const e of ends){if(e.g){mk('line',{x1:W-mr+8,x2:W-mr+18,y1:e.y,y2:e.y,stroke:e.c,'stroke-width':3},svg);txt(`${e.n} ${money(e.v)}`,{x:W-mr+22,y:e.y+4},svg)}
+ for(const e of ends){if(e.g){mk('line',{x1:W-mr+8,x2:W-mr+18,y1:e.y,y2:e.y,stroke:e.c,'stroke-width':3},svg);txt(`${e.n} ${e.px?e.v.toFixed(2):money(e.v)}`,{x:W-mr+22,y:e.y+4},svg)}
   else txt(`${e.n} ${e.n==='ES'?e.v.toFixed(2):e.v.toFixed(0)}`,{x:W-mr+8,y:e.y+4,class:e.n==='ES'?'pl':''},svg)}
  txt('ES (future), per minute',{x:ml,y:16,class:'pl'},svg);
  // day separators
@@ -367,6 +379,7 @@ function show(i,px,py){
   a.appendChild(document.createTextNode(k));const b=document.createElement('b');b.textContent=v;r.append(a,b);tip.appendChild(r)};
  const h=document.createElement('div');h.style.fontWeight='600';h.style.marginBottom='4px';h.textContent=`${D.day[i]} ${D.t[i]} ET`;tip.appendChild(h);
  row('ES',D.es[i]==null?'–':D.es[i].toFixed(2),css('--price'));
+ for(const L of D.lines)row(L.label,L.vals[i]==null?'–':L.vals[i].toFixed(2),css(LS[L.key].c),LS[L.key].d?'dashed':null);
  row('Gamma flip',D.gflip[i]==null?'–':D.gflip[i].toFixed(2),css('--gflip'),'dashed');
  row('Vanna flip',D.vflip[i]==null?'–':D.vflip[i].toFixed(2),css('--vflip'),'dotted');
  if(D.iv[i]!=null)row('ATM IV',D.iv[i].toFixed(2)+'%');
@@ -376,7 +389,7 @@ function show(i,px,py){
 }
 document.querySelectorAll('.seg button').forEach(b=>b.addEventListener('click',()=>{mode=b.dataset.mode;
  document.querySelectorAll('.seg button').forEach(o=>o.setAttribute('aria-pressed',o===b));draw()}));
-document.getElementById('dl').addEventListener('click',()=>{const cols=['day','t','es','hi','lo','gflip','vflip','iv','cell'];
+document.getElementById('dl').addEventListener('click',()=>{const cols=['day','t','es','hi','lo','gflip','vflip','iv','cell'];D.lines.forEach(l=>{D[l.key]=l.vals;cols.push(l.key)});
  const head=cols.concat(D.greeks.flatMap(g=>[g.key,'d_'+g.key]));const lines=[head.join(',')];
  for(let i=0;i<N;i++)lines.push(cols.map(c=>{const v=D[c][i];return v==null?'':(typeof v==='string'?'"'+v.replace(/"/g,'""')+'"':v)}).concat(D.greeks.flatMap(g=>[g.level[i]??'',g.change[i]??''])).join(','));
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/csv'}));a.download='greek_price_minutes.csv';a.click()});
@@ -396,6 +409,8 @@ def main() -> None:
     ap.add_argument("--symbol", default="SPX", help="SPX (default, ES) or NDX (NQ)")
     ap.add_argument("--scope", default="auto", choices=["auto", "all", "0dte"], help="greek totals over all expiries or today's only")
     ap.add_argument("--root", default=str(ld.REC), help="recorder folder (default data/schwab/gex/rec; the VM copy: data/schwab/gex_cloud/rec)")
+    ap.add_argument("--archive", default=str(ld.ARCHIVE), help="folder with ES_1min.parquet (volume for VWAP; bots/schwab_archiver.py)")
+    ap.add_argument("--ema", default="9,21,50", help="EMA lengths in 1-minute bars (default 9,21,50)")
     ap.add_argument("--horizon", type=int, default=15, help="minutes ahead for the regime tables (default 15)")
     ap.add_argument("--all-hours", action="store_true", help="keep minutes outside 09:30-16:00 New York")
     ap.add_argument("--out", help="HTML file (default data/schwab/gex/reports/greek_price_<symbol>_<day>[_<to>].html)")
@@ -407,13 +422,15 @@ def main() -> None:
     if a.demo:
         root = gp.synthetic_recording(Path(tempfile.mkdtemp(prefix="greek_demo_")), symbol=a.symbol.replace("$", ""))
         a.day, a.to = "2026-12-15", "2026-12-17"
+        a.archive = str(root)
     sym = a.symbol.replace("$", "")
     recorded = sorted(p.name for p in (root / "snap" / sym).glob("*") if p.is_dir()) if (root / "snap" / sym).exists() else []
     if a.list or not (a.day or recorded):
         print("\n".join(recorded) if recorded else f"nothing recorded under {root / 'snap' / sym}")
         return
     day = a.day or recorded[-1]
-    f = gp.frame(sym, day, a.to, root=root, scope=a.scope, rth=not a.all_hours)
+    f = gp.frame(sym, day, a.to, root=root, scope=a.scope, rth=not a.all_hours, archive=Path(a.archive),
+                 emas=tuple(int(n) for n in a.ema.split(",") if n))
     if f.empty or f.es.notna().sum() < 2:
         sys.exit(f"no {sym} minutes with an ES price for {day}{' to ' + a.to if a.to else ''} under {root}")
     rng = day + (f" to {a.to}" if a.to else "")
@@ -423,6 +440,8 @@ def main() -> None:
     out.write_text(render(f, dict(range=rng + (" (SYNTHETIC)" if a.demo else ""), symbol=sym, synthetic=a.demo,
                                   made=datetime.now().strftime("%Y-%m-%d %H:%M")), a.horizon), encoding="utf-8")
     print(f"{len(f):,} minutes, {f.day.nunique()} day(s), greeks from {f.greeks_src.iloc[0]} -> {out}")
+    if (f.vwap_src == "none").all():
+        print("no VWAP: the 1-minute ES archive (with volume) does not cover these days; run python bots/schwab_archiver.py first")
     if a.open:
         webbrowser.open(out.resolve().as_uri())
 

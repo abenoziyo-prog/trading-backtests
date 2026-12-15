@@ -43,6 +43,7 @@ CHANGE = 5                # minutes for the change (rate of change) of each gree
 MIN_DAYS = 10             # fewer separate days than this: descriptive only, no conclusion
 MIN_EPISODES = 20         # fewer separate stretches of one sign than this: descriptive only
 YEAR_MIN = 252 * 390      # cash minutes in a year, to annualise 1-minute volatility
+EMAS = (9, 21, 50)          # EMA lengths in 1-minute bars on the price chart
 # the grid cell's label -> what the two hedges do to the move (greek_matrix.cell)
 CELL_KIND = (("squeeze", "amplify"), ("Both push down", "amplify"), ("Both lean", "damp"), ("Flows fight", "fight"),
              ("One flow", "one"), ("No hedge", "none"))
@@ -59,11 +60,13 @@ def _minute(df: pd.DataFrame, t: str = "t_recv_utc") -> pd.Series:
     return df[t].dt.tz_convert(NY).dt.floor("1min") + pd.Timedelta(minutes=1)
 
 
-def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto", rth: bool = True) -> pd.DataFrame:
+def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto", rth: bool = True,
+          archive: Path = ld.ARCHIVE, emas=EMAS) -> pd.DataFrame:
     """One row per minute over the New York days start..end (see the module text). Columns: day, es, es_hi, es_lo,
     one column per GREEKS key present, gamma_flip / vanna_flip / gamma_flip_0dte on the future, atm_iv, cell (label),
     cell_kind, cell_weak, greeks_src. `scope`: all (all-expiries totals), 0dte, or auto (all when recorded).
-    `rth`: keep 09:30-16:00 only. Empty when nothing was recorded."""
+    `rth`: keep 09:30-16:00 only. Also vwap and ema_<n> (add_indicators; `archive` holds the 1-minute ES bars with
+    volume). Empty when nothing was recorded."""
     s = ld.read("snap", symbol, start, end, root=root)
     if s.empty:
         return pd.DataFrame()
@@ -102,6 +105,8 @@ def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto"
     out["greeks_src"] = "all expiries" if use_term else "0DTE"
     out = out.reset_index().rename(columns={"t": "t_ny"})
     out["day"] = out.t_ny.dt.strftime("%Y-%m-%d")
+    fut = ld.FUTURE.get(symbol.replace("$", ""), "ES")
+    out = add_indicators(out, ld.es_1min(fut, archive), emas)
     if rth:
         hm = out.t_ny.dt.hour * 60 + out.t_ny.dt.minute
         out = out[(hm > 9 * 60 + 30) & (hm <= 16 * 60)]   # minute ends 09:31..16:00
@@ -109,6 +114,46 @@ def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto"
     for c in [k for k in GREEKS if k in out] + ["es", "es_hi", "es_lo", "gamma_flip", "vanna_flip", "gamma_flip_0dte", "atm_iv"]:
         out[c] = pd.to_numeric(out[c], errors="coerce")
     return add_returns(out.reset_index(drop=True))
+
+
+def add_indicators(f: pd.DataFrame, bars: pd.DataFrame | None = None, emas=EMAS) -> pd.DataFrame:
+    """Session VWAP and EMAs of the future on the minute frame, each value known at the minute's end.
+    vwap: from 09:30 New York each day, typical price (high + low + close) / 3 weighted by volume, from the 1-minute
+    archive `bars` (ld.es_1min: indexed by bar END). The recorder has no futures volume, so without the archive
+    there is no VWAP (column empty, vwap_src 'none').
+    ema_<n>: exponential average of 1-minute closes (span n, no reset at the day boundary): of the archive's closes
+    (every minute, overnight included) when it covers the frame, else of the recorded minutes (es), which start at
+    the map's 06:25 start, so the first n minutes of a day are still warming up."""
+    f = f.copy()
+    f["vwap"], f["vwap_src"] = np.nan, "none"
+    t = f.t_ny
+    use_bars = bars is not None and len(bars) and "volume" in bars
+    if use_bars:
+        b = bars.copy()
+        b.index = b.index.tz_convert(NY)
+        b = b[(b.index >= t.min() - pd.Timedelta(days=3)) & (b.index <= t.max())]
+        use_bars = len(b) > 0
+    if use_bars:
+        hm = b.index.hour * 60 + b.index.minute
+        rth = b[(hm > 9 * 60 + 30) & (hm <= 16 * 60)]
+        if len(rth):
+            day = rth.index.strftime("%Y-%m-%d")
+            pv = ((rth.high + rth.low + rth.close) / 3 * rth.volume).groupby(day).cumsum()
+            v = rth.volume.groupby(day).cumsum()
+            vw = (pv / v.where(v > 0))
+            f["vwap"] = vw.reindex(t).to_numpy()
+            f.loc[f.vwap.notna(), "vwap_src"] = "1min archive"
+        closes = b.close
+        cover = closes.reindex(t).notna().mean()
+    else:
+        cover = 0.0
+    for n in emas:
+        if use_bars and cover >= 0.9:
+            f[f"ema_{n}"] = closes.ewm(span=n, adjust=False).mean().reindex(t).to_numpy()
+        else:
+            f[f"ema_{n}"] = f.es.ewm(span=n, adjust=False).mean()
+    f["ema_src"] = "1min archive" if use_bars and cover >= 0.9 else "recorded minutes"
+    return f
 
 
 def greek_keys(f: pd.DataFrame) -> list[str]:
@@ -246,7 +291,8 @@ def sample_note(f: pd.DataFrame) -> str:
 
 def synthetic_recording(root: Path, days=("2026-12-15", "2026-12-16", "2026-12-17"), symbol: str = "SPX", step_s: int = 5,
                         seed: int = 7) -> Path:
-    """Write SYNTHETIC recorder files (snap and term_exp, only the columns frame() reads) for testing the report
+    """Write SYNTHETIC recorder files (snap and term_exp, only the columns frame() reads, plus <FUT>_1min.parquet with
+    made-up volume in `root` itself, for archive=root) for testing the report
     without real data. The made-up rules: net gamma follows ES against a drifting gamma flip; ES moves about twice
     as much below the flip; vanna turns on a vanna flip; IV falls as ES rises; the grid cell follows the 15-minute
     ES and IV changes as greek_matrix.cell does. Nothing here is market data."""
@@ -254,6 +300,7 @@ def synthetic_recording(root: Path, days=("2026-12-15", "2026-12-16", "2026-12-1
     rng = np.random.default_rng(seed)
     root = Path(root)
     px = 6850.0
+    bars = []
     for day in days:
         t0 = pd.Timestamp(f"{day} 09:30", tz=NY)
         n = int(6.5 * 3600 / step_s)
@@ -296,9 +343,15 @@ def synthetic_recording(root: Path, days=("2026-12-15", "2026-12-16", "2026-12-1
             gex=tr.net.to_numpy() * 2.2, vanna=tr.vex.to_numpy() * 3, charm=tr.chx.to_numpy() * 1.5, vega=tr.vgx.to_numpy() * 4,
             dex=tr.dxx.to_numpy() * 1.8, theta=tr.thx.to_numpy() * 1.3, gamma_flip=tr.gv_gamma_flip_all_expiries_level.to_numpy() - 12,
             vanna_flip=vflip - 12))
+        m = snap.set_index(snap.t_snap_ny.dt.floor("1min")).futLast   # a SYNTHETIC 1-minute archive with volume
+        ob = m.groupby(level=0).agg(["first", "max", "min", "last"]).set_axis(["open", "high", "low", "close"], axis=1)
+        ob["volume"] = rng.integers(500, 4000, len(ob)).astype(float)
+        bars.append(ob)
         for stream, df in (("snap", snap), ("term_exp", term)):
             d = root / stream / symbol / day
             d.mkdir(parents=True, exist_ok=True)
             for hh, part in df.groupby(df.t_recv_utc.dt.tz_convert(NY).dt.hour):
                 part.to_parquet(d / f"{hh:02d}.parquet", index=False)
+    fut = ld.FUTURE.get(symbol, "ES")
+    pd.concat(bars).rename_axis("datetime").to_parquet(root / f"{fut}_1min.parquet")   # archive=root reads it
     return root

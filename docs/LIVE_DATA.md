@@ -95,6 +95,8 @@ check any finding on separate days (walk-forward).
 `scripts/greek_price_report.py` turns a recorded day (or range) into one self-contained HTML page:
 
 - ES per minute, shaded by the sign of net dealer gamma, with the gamma flip and vanna flip on the future.
+- Session VWAP (from 09:30, volume from the 1-minute archive `data/schwab/ES_1min.parquet`: run
+  `python bots/schwab_archiver.py` first; the recorder has no futures volume) and EMA 9 / 21 / 50 of 1-minute closes.
 - A band with the gamma x vanna grid cell (version A).
 - One panel per greek total (gamma, gamma 0DTE only, vanna, charm, vega, delta, theta), blue above zero and red
   below, switchable between level and change over 5 minutes.

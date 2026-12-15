@@ -3,6 +3,8 @@ write what each setting would have made after costs. quant.live.algo_models has 
 
     python scripts/algo_sweep.py --day 2026-12-14 --archive data/yahoo --root data/schwab/gex_cloud/rec
     python scripts/algo_sweep.py --day 2026-12-14 --archive data/yahoo          # no greek filters
+    python scripts/algo_sweep.py --day 2026-12-15 --archive data/yahoo --root data/schwab/gex_cloud/rec \
+        --replay reports/algo/2026-12-14/top_models.csv     # OUT-OF-SAMPLE: re-run the 12-14 winners, unchanged
     python scripts/algo_sweep.py --demo                                          # SYNTHETIC bars, to see the output
 
 Writes to reports/algo/<day>/ (or --out):
@@ -69,7 +71,8 @@ def model_table(df: pd.DataFrame, account: float, target: float) -> pd.DataFrame
         "Return % of account": df.net_usd.map(pct), "Ending balance $": (account + df.net_usd).round(2),
         "Max drawdown $": df.max_dd_usd, "Max drawdown % of account": df.max_dd_usd.map(pct),
         "Profit factor": df.profit_factor.map(lambda v: "no losses" if v == np.inf else v),
-        "First entry": df.first_entry, "Last exit": df.last_exit})
+        "First entry": df.first_entry, "Last exit": df.last_exit,
+        **({"PnL $ on the day it was picked": df.picked_day_net_usd} if "picked_day_net_usd" in df else {})})
 
 
 def greek_effect(res: pd.DataFrame) -> pd.DataFrame:
@@ -82,7 +85,10 @@ def greek_effect(res: pd.DataFrame) -> pd.DataFrame:
     g = g.assign(diff=g.net_usd - g.base_usd)
     out = g.groupby(["greek_filter", "greek_exit"]).agg(
         settings=("diff", "size"), share_improved=("diff", lambda x: round(float((x > 0).mean()), 3)),
-        median_change_usd=("diff", "median"), best_net_usd=("net_usd", "max")).reset_index()
+        median_change_usd=("diff", "median"), best_net_usd=("net_usd", "max"), max_trades=("trades", "max")).reset_index()
+    # a filter that was never true on the day (e.g. gamma positive when gamma stayed negative) blocks every trade:
+    # it says nothing about the greek, so it is left out
+    out = out[out.max_trades > 0].drop(columns="max_trades")
     out["greek_filter"] = out.greek_filter.map(lambda x: am.greek_words(x) if x != "none" else "none")
     return out.sort_values("median_change_usd", ascending=False, ignore_index=True)
 
@@ -99,7 +105,8 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
             ("Instrument", "ES (E-mini S&P 500 March 2027); $50 per point per contract"), ("Costs", costs.label),
             ("Settings tested", len(res)), ("Settings profitable after costs", int((res.net_usd > 0).sum())),
             ("Hindsight best with 3 trades $ (the target)", f"{target:.2f}"),
-            ("Sample", "IN-SAMPLE, ONE DAY: the best rows are the best fit to this day, not a proven edge"),
+            ("Sample", res["sample"].iloc[0] if "REPLAY" in str(res["sample"].iloc[0]) else
+             "IN-SAMPLE, ONE DAY: the best rows are the best fit to this day, not a proven edge"),
             ("Fills", "signal at bar close, entry/exit at the next bar open; stop fills at the stop; target fills at the "
                       "band; stop wins if a bar hits both; flat by 16:00")]
     for _, b in bench.iterrows():
@@ -197,6 +204,8 @@ def main(argv=None) -> int:
     ap.add_argument("--contracts", type=int, default=1, help="ES contracts per trade (default 1)")
     ap.add_argument("--trades", type=int, default=50, help="write the trades of this many top settings")
     ap.add_argument("--demo", action="store_true", help="synthetic bars, no files needed")
+    ap.add_argument("--replay", default=None, help="a models.csv / top_models.csv from an earlier run: re-run exactly "
+                    "those settings on --day (no new search), keeping their model IDs")
     a = ap.parse_args(argv)
 
     if a.demo:
@@ -221,11 +230,24 @@ def main(argv=None) -> int:
     print(f"{len(day_bars)} bars on {a.day}; running about {len(am.grid()):,} base settings"
           + (f", then the greek filters and exits on the best {am.OVERLAY_TOP}" if greeks is not None else "")
           + " (a few minutes) ...")
-    res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs)
+    if a.replay:
+        src = pd.read_csv(a.replay)
+        src = src[src.get("spec").notna()] if "spec" in src else src.iloc[0:0]
+        if src.empty:
+            print(f"{a.replay} has no `spec` column: re-run the original day with this version first")
+            return 1
+        models, ids = [am.from_spec(x) for x in src.spec], list(src.model_id)
+        print(f"replaying {len(models)} settings from {a.replay} on {a.day} (out-of-sample for them)")
+        res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs, models=models, ids=ids)
+        res = res.assign(sample=f"REPLAY: settings picked on another day, unchanged, run on {a.day}")
+        prev = src.set_index("model_id").net_usd
+        res["picked_day_net_usd"] = res.model_id.map(prev)
+    else:
+        res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs)
     bench = pd.DataFrame(am.benchmarks(bars, a.day, costs))
     hind, hind_tr = am.hindsight(bars, a.day, costs)
     regimes = am.greek_regimes(bars, a.day, greeks)
-    out = Path(a.out) if a.out else ROOT / "reports" / "algo" / (a.day + ("-DEMO" if a.demo else ""))
+    out = Path(a.out) if a.out else ROOT / "reports" / "algo" / (a.day + ("-DEMO" if a.demo else "") + ("-replay" if a.replay else ""))
     out.mkdir(parents=True, exist_ok=True)
 
     models = pd.concat([bench, res], ignore_index=True)

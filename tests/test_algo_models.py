@@ -33,7 +33,7 @@ def test_resample_buckets_align_to_the_clock_and_keep_ohlcv():
 
 def test_vwap_and_sd_from_the_open():
     b = bars_from([100.0, 102.0])
-    vw, sd = am.session_vwap(b, DAY)
+    vw, sd = am.session_vwap(b, DAY, warmup=0)
     tp = (b.high + b.low + b.close) / 3
     assert np.isclose(vw.iloc[1], tp.mean()) and np.isclose(sd.iloc[1], tp.std(ddof=0))
 
@@ -209,3 +209,31 @@ def test_greek_filter_tokens_and_exit():
     assert ex[(ind.d_gamma > 0).to_numpy()].all()
     r = am.greek_regimes(b, DAY, g)
     assert {"level signs gamma / vega", "5-min change gamma / vega", "lead / lag"} <= set(r.config)
+
+
+def test_sd_bands_wait_for_the_warmup():
+    b = bars_from(100 + np.sin(np.arange(30)))
+    _, sd = am.session_vwap(b, DAY)
+    t = b.index
+    assert sd[t <= pd.Timestamp(f"{DAY} 09:40", tz=NY)].isna().all() and sd[t > pd.Timestamp(f"{DAY} 09:40", tz=NY)].notna().all()
+
+
+def test_replay_reruns_the_same_settings_with_their_ids(tmp_path):
+    spec = importlib.util.spec_from_file_location("algo_sweep", ROOT / "scripts" / "algo_sweep.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    orig, top = am.grid, am.OVERLAY_TOP
+    am.grid, am.OVERLAY_TOP = (lambda *a, **k: orig()[::50]), 1
+    try:
+        assert mod.main(["--demo", "--out", str(tmp_path / "a")]) == 0
+        picked = pd.read_csv(tmp_path / "a" / "top_models.csv")
+        assert mod.main(["--demo", "--day", "2026-12-15", "--replay", str(tmp_path / "a" / "top_models.csv"),
+                         "--out", str(tmp_path / "b")]) == 0
+    finally:
+        am.grid, am.OVERLAY_TOP = orig, top
+    m = pd.read_csv(tmp_path / "b" / "models.csv")
+    m = m[m.family != "benchmark"]
+    assert set(m.model_id) == set(picked.model_id) and m["sample"].str.contains("REPLAY").all()
+    assert (m.spec.isin(picked.spec)).all() and m.picked_day_net_usd.notna().all()
+    for s_ in picked.spec:
+        assert am.spec_of(am.from_spec(s_)) == s_

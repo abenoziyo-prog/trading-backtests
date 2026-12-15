@@ -31,6 +31,10 @@ SPX, NDX, SPY or QQQ (ES or NQ for `fut_quotes`).
 The files written before this change are unchanged: `gex_live.csv`, `gex_greeks.csv`, `gex_grid.csv`, the per-minute
 0DTE chain and the 5-minute all-expiries chain.
 
+On the Mac, `scripts/pull_from_vm.sh` copies the cloud server's recordings to `data/schwab/gex_cloud/rec/`. The loader
+reads that folder when there is no local `data/schwab/gex/rec/`, and `--root` picks either one. A merge into
+`<HH>.parquet` happens on the server when its hour is over, and the next pull brings the merged file.
+
 ## Timestamps
 
 Every row has the same clock columns, so the streams join on time:

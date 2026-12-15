@@ -27,7 +27,10 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[3]
-REC = ROOT / "data" / "schwab" / "gex" / "rec"
+# the recorder's folder: where the map runs (data/schwab/gex/rec), or on the Mac the copy that
+# scripts/pull_from_vm.sh brings from the cloud server (data/schwab/gex_cloud/rec) when there is no local one
+REC = next((p for p in (ROOT / "data" / "schwab" / "gex" / "rec", ROOT / "data" / "schwab" / "gex_cloud" / "rec") if p.exists()),
+           ROOT / "data" / "schwab" / "gex" / "rec")
 ARCHIVE = ROOT / "data" / "schwab"
 FUTURE = {"SPX": "ES", "SPY": "ES", "NDX": "NQ", "QQQ": "NQ"}
 # snap columns used as features by default in panel(): the page's numbers that move during the day

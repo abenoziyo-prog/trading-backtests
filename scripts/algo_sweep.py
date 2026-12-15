@@ -13,7 +13,12 @@ Writes to reports/algo/<day>/ (or --out):
                    TOP 20 MODELS (identical trade lists shown once; % of the 3-trade hindsight best);
                    BEST MODEL OF EACH TYPE; TOP 10 TRADES; TRADES OF THE MODELS ABOVE (PnL, running balance);
                    GREEK FILTERS AND EXITS (does adding each one help the same setting?); GREEK REGIMES (ES moves
-                   per greek configuration, lead/lag check); MODEL TYPES
+                   per greek configuration, lead/lag check); NESTED MODELS (one model per time window, handing
+                   over to the next: the best schedule for 15 / 30 / 60-minute windows and 0..5 handovers, chosen
+                   from the top 40 distinct models + the best of each type, and FLAT); MODELS USED IN THE
+                   SCHEDULES; HANDOVER MATRIX (model A, then model B at the best 15-min mark, top 12, with the
+                   handover times); MODEL TYPES
+  schedules.csv    the nested schedules, so --replay re-runs them on another day
   models.csv, top_models.csv, families.csv, trades.csv   the raw tables
 
 Model types: swing (stop-and-reverse on the MA crosses: short, flip long, re-short), stack_vwap, regime_cross,
@@ -38,6 +43,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from quant.live import algo_combo as combo  # noqa: E402
 from quant.live import algo_models as am  # noqa: E402
 
 
@@ -93,9 +99,75 @@ def greek_effect(res: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values("median_change_usd", ascending=False, ignore_index=True)
 
 
+N_CANDIDATES = 40          # distinct top models that the nested schedules choose from (plus the best of each type)
+N_MATRIX = 12              # models in the A-then-B handover matrix
+
+
+def candidates(res: pd.DataFrame, trades: pd.DataFrame, n: int = N_CANDIDATES) -> pd.DataFrame:
+    d = distinct(res, trades)
+    d = d[d.trades > 0].drop_duplicates("trade_list")
+    d["uses_greeks"] = (d.greek_filter != "none") | (d.greek_exit != "none")
+    per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks"])
+    return pd.concat([d.head(n), per]).drop_duplicates("model_id").sort_values("net_usd", ascending=False)
+
+
+def nested_sections(bars, day, res, trades, cands, costs, account, target, replay_plans=None):
+    """The nested-model sections: best schedules (or, in a replay, the pick day's schedules re-run), the A-then-B
+    matrix. Returns (sections, schedules table to save)."""
+    tfs = {r.model_id: int(str(r.timeframe).rstrip("m")) for r in res.itertuples()}
+    paths = combo.model_paths(bars, day, trades[trades.model_id.isin(cands.model_id)], tfs, costs)
+    for m in cands.model_id:                       # a model with no trades on this day sits flat
+        paths.setdefault(m, paths[combo.FLAT])
+    best_single = float(cands.net_usd.max()) if len(cands) else 0.0
+    pct = lambda usd: round(usd / account * 100, 2)  # noqa: E731
+    sections = []
+    if replay_plans is not None:
+        rows = []
+        for r in replay_plans.itertuples():
+            plan = combo.plan_from_text(r.schedule)
+            if any(m not in paths for _, _, m in plan):
+                continue
+            x = combo.schedule_pnl(paths, plan, costs)
+            rows.append({"Window grid (min)": r.grid_min, "Handovers": r.handovers, "Schedule": r.schedule,
+                         "Net PnL $": x["net_usd"], "Return % of account": pct(x["net_usd"]),
+                         "Max drawdown $": x["max_dd_usd"], "Contracts traded": x["contracts_traded"],
+                         "PnL $ on the day it was picked": r.net_usd})
+        sections.append(("NESTED MODELS REPLAYED: the schedules picked on the earlier day, unchanged, on this day",
+                         pd.DataFrame(rows)))
+        return sections, pd.DataFrame()
+    sch = combo.best_schedules(paths, grids=(15, 30, 60), max_switches=5, costs=costs)
+    sch["schedule"] = sch.plan.map(combo.plan_text)
+    sch = sch.sort_values(["net_usd", "max_dd_usd"], ascending=[False, False], ignore_index=True)
+    sections.append(("NESTED MODELS: best schedule of models by time window (one contract; at a handover the old "
+                     "model's position is closed and the new model's opened at that minute's open). PICKED WITH "
+                     "HINDSIGHT on this day: replay before trusting", pd.DataFrame({
+                         "Window grid (min)": sch.grid_min, "Max handovers allowed": sch.max_handovers,
+                         "Handovers used": sch.handovers, "Schedule": sch.schedule, "Net PnL $": sch.net_usd,
+                         "% of hindsight best (3 trades)": (sch.net_usd / target * 100).round(1) if target > 0 else np.nan,
+                         "Return % of account": sch.net_usd.map(pct), "Max drawdown $": sch.max_dd_usd,
+                         "PnL / max drawdown": (sch.net_usd / sch.max_dd_usd.abs().replace(0, np.nan)).round(1),
+                         "Contracts traded": sch.contracts_traded,
+                         "Gain vs best single model $": (sch.net_usd - best_single).round(2)})))
+    used = sorted({m for plan in sch.plan for _, _, m in plan} - {combo.FLAT})
+    desc = res.set_index("model_id")
+    sections.append(("MODELS USED IN THE SCHEDULES", pd.DataFrame({
+        "Model ID": used, "Rules": [desc.description.get(m, "") for m in used],
+        "Alone: net PnL $": [desc.net_usd.get(m, np.nan) for m in used],
+        "Alone: max drawdown $": [desc.max_dd_usd.get(m, np.nan) for m in used]})))
+    ids = list(cands.model_id.head(N_MATRIX))
+    pnl, when = combo.handoff_matrix(paths, ids, grid=15, costs=costs)
+    mat = pnl.round(0).reset_index().rename(columns={"index": "First model (row), then model (column)"})
+    sections.append(("HANDOVER MATRIX, NET PnL $: run the row model, hand over to the column model at the best "
+                     "15-minute mark (diagonal = the model alone)", mat))
+    tm = when.reset_index().rename(columns={"index": "First model (row), then model (column)"})
+    sections.append(("HANDOVER MATRIX, TIME OF THE HANDOVER (ET)", tm))
+    keep = sch[["grid_min", "max_handovers", "handovers", "schedule", "net_usd", "max_dd_usd", "contracts_traded"]]
+    return sections, keep
+
+
 def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame, res: pd.DataFrame,
                 fam: pd.DataFrame, trades: pd.DataFrame, hind: pd.DataFrame, hind_tr: pd.DataFrame,
-                regimes: pd.DataFrame, n_top: int = 10, n_models: int = 20) -> pd.DataFrame:
+                regimes: pd.DataFrame, n_top: int = 10, n_models: int = 20, extra: list | None = None) -> pd.DataFrame:
     """One comma-separated file in titled sections, each with its own header row, separated by a blank row.
     Returns the model rows whose trades are listed."""
     pct = lambda usd: round(usd / account * 100, 2)  # noqa: E731
@@ -175,6 +247,7 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
                              "corr_with_es_past_5min": "Corr with ES past 5 min",
                              "corr_with_es_next_15min": "Corr with ES next 15 min"})))
 
+    sections.extend(extra or [])
     sections.append(("MODEL TYPES (is the typical setting profitable, or only the best one?)", fam.rename(columns={
         "family": "Model type", "timeframe": "Timeframe", "settings": "Settings tested",
         "profitable_share": "Share profitable", "median_net_usd": "Median net PnL $", "best_net_usd": "Best net PnL $",
@@ -257,9 +330,23 @@ def main(argv=None) -> int:
     if len(trades):
         trades = add_pnl(trades, a.account)
     sheet = out / f"algo_{a.day}.csv"
-    listed = write_sheet(sheet, a.day, a.account, costs, bench, res, fam, trades, hind, hind_tr, regimes)
-    listed.to_csv(out / "top_models.csv", index=False)
-    keep = set(res.model_id.head(a.trades)) | set(listed.model_id)
+    target = float(hind.loc[hind.k == 3, "net_usd"].iloc[0]) if len(hind) and (hind.k == 3).any() else np.nan
+    extra, cands = [], pd.DataFrame(columns=["model_id"])
+    if len(trades):
+        cands = res if a.replay else candidates(res, trades)
+        plans = None
+        if a.replay:
+            f = Path(a.replay).parent / "schedules.csv"
+            plans = pd.read_csv(f) if f.exists() else None
+        if not a.replay or plans is not None:
+            print("nested models: searching schedules ..." if plans is None else f"replaying the schedules in {f}")
+            extra, sch = nested_sections(bars, a.day, res, trades, cands, costs, a.account, target, plans)
+            if len(sch):
+                sch.to_csv(out / "schedules.csv", index=False)
+    listed = write_sheet(sheet, a.day, a.account, costs, bench, res, fam, trades, hind, hind_tr, regimes, extra=extra)
+    pd.concat([listed, res[res.model_id.isin(cands.model_id)]]).drop_duplicates("model_id").to_csv(
+        out / "top_models.csv", index=False)
+    keep = set(res.model_id.head(a.trades)) | set(listed.model_id) | set(cands.model_id)
     if len(trades):
         trades[trades.model_id.isin(keep)].to_csv(out / "trades.csv", index=False)
 

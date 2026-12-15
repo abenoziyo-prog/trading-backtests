@@ -83,3 +83,20 @@ def test_script_demo_writes_the_sheet(tmp_path):
     for want in ("SUMMARY", "CALIBRATION: percentiles", "BAND TOUCHES", "EXIT TYPES", "BEST EXIT PER MODEL",
                  "ALL RESULTS", "DAILY PnL"):
         assert want in txt, want
+
+
+def test_htf_study_on_synthetic_days():
+    from quant.live import htf_study as hs
+    bars = es.synthetic_days()
+    days = es.sessions(bars)
+    al = hs.alignment(bars, days)
+    assert set(al["filter"]) == set(hs.FILTERS)
+    assert ((al.share_red + al.share_green + al.share_mixed - 1).abs() < 0.01).all()
+    m = am.Model("pullback", lens=(5, 13, 34), side="both", level="fast", tp_sd=3.0, stop="vwap", exit="none")
+    res, daily = es.study(bars, days, {"A": m}, variants_fn=hs.variants)
+    assert len(res) == len(hs.variants(m))
+    unf = res[(res["mode"] == "own exit") & (res.exit == "none")].trades_per_day.iloc[0]
+    filt = res[(res["mode"] == "own exit") & (res.exit != "none")].trades_per_day
+    assert (filt <= unf + 1e-9).all()                  # a filter can only remove entries
+    ft = hs.filter_types(res)
+    assert len(ft) == 3 * len(hs.FILTERS)

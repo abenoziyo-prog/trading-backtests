@@ -240,3 +240,32 @@ def test_replay_reruns_the_same_settings_with_their_ids(tmp_path):
         assert am.spec_of(am.from_spec(s_)) == s_
     sheet = open(tmp_path / "b" / "algo_2026-12-15.csv").read()
     assert "NESTED MODELS REPLAYED" in sheet and "SWAP RULES REPLAYED" in sheet
+
+
+def test_htf_colors_are_causal_and_match_candles():
+    b = am.synthetic_day("2026-12-14")
+    full = am.htf_colors(b)
+    cut = b[b.index <= pd.Timestamp("2026-12-14 11:20", tz=am.NY)]
+    part = am.htf_colors(cut)
+    for k in full:                       # adding later bars never changes an earlier value
+        assert (full[k].loc[cut.index] == part[k]).all(), k
+    t = pd.Timestamp("2026-12-14 11:20", tz=am.NY)
+    c4 = b[(b.index > pd.Timestamp("2026-12-14 06:00", tz=am.NY)) & (b.index <= pd.Timestamp("2026-12-14 10:00", tz=am.NY))]
+    assert full["htf_c_4h"][t] == np.sign(c4.close.iloc[-1] - c4.open.iloc[0])
+    c1 = b[(b.index > pd.Timestamp("2026-12-14 11:00", tz=am.NY)) & (b.index <= t)]
+    assert full["htf_l_1h"][t] == np.sign(c1.close.iloc[-1] - c1.open.iloc[0])
+
+
+def test_htf_filter_only_keeps_aligned_trades():
+    bars = am.synthetic_day("2026-12-14")
+    m = am.Model("swing", tf=5, ma="wma", lens=(5, 13, 34), side="both", exit="fast_mid")
+    b = am.indicators(bars, "2026-12-14", 5, "wma", (5, 13, 34), None)
+    for spec in ("4h&1h", "live:2h&1h"):
+        f = am.Model(**{**am.asdict(m), "htf": spec, "extra": {}})
+        kind, tfs = am.htf_dirs(spec)
+        for tr in am.run(b, f):
+            sig_t = b.index[b.index.get_loc(tr["entry_t"]) - 1]      # signal bar = the bar before the entry
+            want = -1 if tr["side"] == "short" else 1
+            assert all(b.loc[sig_t, f"htf_{kind}_{t}"] == want for t in tfs)
+        assert "candles" in am.describe(f)
+        assert am.from_spec(am.spec_of(f)).htf == spec

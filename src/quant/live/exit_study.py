@@ -103,7 +103,7 @@ def variants(m: am.Model) -> list[tuple[str, str, am.Model]]:
 
 
 def study(bars1: pd.DataFrame, days: list[str], models: dict, costs: am.Costs = am.Costs(),
-          greeks_by_day: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+          greeks_by_day: dict | None = None, variants_fn=None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Every model x exit on every day. models: {model_id: Model}. Returns (one row per model x exit with totals over
     the days, one row per model x exit x day)."""
     daily = []
@@ -117,7 +117,7 @@ def study(bars1: pd.DataFrame, days: list[str], models: dict, costs: am.Costs = 
             b = cache[key]
             if b.empty:
                 continue
-            for mode, ex, v in variants(m):
+            for mode, ex, v in (variants_fn or variants)(m):
                 tr = am.run(b, v, costs)
                 daily.append(dict(model_id=mid, mode=mode, exit=ex, day=day, trades=len(tr),
                                   pnl_usd=round(sum(x["usd"] for x in tr), 2)))

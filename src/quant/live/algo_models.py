@@ -83,6 +83,9 @@ class Model:
     trig: str = "cross"             # swing: cross (fast crosses mid) or stack (full stack forms)
     dexit: str = "none"             # dynamic exits, tokens joined by "&" (see DEXIT_WORDS): atr:k, sdtrail:k, bandstep,
                                     # vwapsd:x, vwaprange:p, giveback:p
+    htf: str = "none"               # higher-timeframe candle filter: none, or e.g. "4h&1h" (last CLOSED candles) or
+                                    # "live:4h&1h" (the candles still forming, price vs their open); see htf_dirs
+    htf_exit: bool = False          # also exit when every listed higher-timeframe candle turns against the trade
     short_vwap: bool = True         # swing: shorts only below VWAP
     long_vwap: bool = False         # swing: longs only above VWAP
     extra: dict = field(default_factory=dict)
@@ -105,6 +108,8 @@ class Model:
         if self.family == "swing":
             p.append(f"trigger={self.trig} short_below_vwap={self.short_vwap} long_above_vwap={self.long_vwap}")
         p.append(f"greek={self.greek}")
+        if self.htf != "none":
+            p.append(f"htf={self.htf}" + (" htf_exit" if self.htf_exit else ""))
         if self.dexit != "none":
             p.append(f"dyn_exit={self.dexit}")
         if self.gexit != "none":
@@ -259,6 +264,10 @@ def indicators(bars1: pd.DataFrame, day: str, tf: int, ma: str, lens: tuple, gre
     b["atr"] = tr.ewm(alpha=1 / ATR_N, adjust=False, min_periods=ATR_N).mean()     # Wilder ATR, warmed on earlier bars
     t0 = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=9, minutes=30)
     b["avg_range"] = prior_range(bars1, day)
+    t_end = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=16)
+    near = bars1[(bars1.index > t_end - pd.Timedelta(days=4)) & (bars1.index <= t_end)]
+    for c, v in htf_colors(near).items():          # higher-timeframe candle colours known at each bar's end
+        b[c] = v.reindex(v.index.union(b.index)).ffill().reindex(b.index)
     b = b[(b.index > t0) & (b.index <= t0 + pd.Timedelta(hours=6, minutes=30))].copy()
     if greeks is not None and len(greeks):
         g = greeks.sort_index()
@@ -270,6 +279,63 @@ def indicators(bars1: pd.DataFrame, day: str, tf: int, ma: str, lens: tuple, gre
                 b[f"d_{c}"] = pd.to_numeric(b[c], errors="coerce").diff(max(1, ROC_MIN // tf))
     return b
 
+
+
+HTF_MINUTES = {"1h": 60, "2h": 120, "4h": 240}
+HTF_ANCHOR_H = 18           # 2h / 4h candles start at the 18:00 New York Globex open (18, 22, 02, 06, 10, 14 for 4h)
+
+
+def htf_colors(bars1: pd.DataFrame) -> dict:
+    """For 1h, 2h and 4h candles built from the 1-minute bars (indexed by bar END): per 1-minute bar end, the colour
+    (+1 green, -1 red, 0 doji / unknown) of
+      htf_c_<tf>: the last candle that had CLOSED by then, and
+      htf_l_<tf>: the candle still forming (close so far vs the candle's open).
+    Hourly candles start on the hour; 2h and 4h candles are anchored at 18:00 (Globex open). Only past bars are used."""
+    out = {}
+    if bars1.empty:
+        return out
+    start = bars1.index - pd.Timedelta(minutes=1)
+    shift = pd.Timedelta(hours=24 - HTF_ANCHOR_H)               # 18:00 -> 00:00, so floor() lines candles up at 18:00
+    for name, mins in HTF_MINUTES.items():
+        key = (start + shift).floor(f"{mins}min") - shift          # candle START, New York
+        g = bars1.groupby(key)
+        c_open, c_close = g.open.first(), g.close.last()
+        col = np.sign(c_close - c_open)
+        done = col[col.index + pd.Timedelta(minutes=mins) <= bars1.index[-1]]      # complete candles only
+        done.index = done.index + pd.Timedelta(minutes=mins)        # known from the candle's END
+        closed = done.reindex(done.index.union(bars1.index)).ffill().reindex(bars1.index)
+        out[f"htf_c_{name}"] = closed.fillna(0.0)
+        out[f"htf_l_{name}"] = pd.Series(np.sign(bars1.close.to_numpy() - c_open.reindex(key).to_numpy()), index=bars1.index)
+    return out
+
+
+def htf_dirs(spec: str) -> tuple[str, list[str]]:
+    """("c" or "l", [timeframes]) from a filter spec such as "4h&1h" or "live:4h&2h"."""
+    live = spec.startswith("live:")
+    tfs = (spec[5:] if live else spec).split("&")
+    for t in tfs:
+        if t not in HTF_MINUTES:
+            raise ValueError(f"unknown higher timeframe {t!r} (use 1h, 2h, 4h)")
+    return ("l" if live else "c"), tfs
+
+
+def htf_ok(b: pd.DataFrame, spec: str, d: int, against: bool = False) -> pd.Series:
+    """True where every listed higher-timeframe candle has colour d (red -1 for a short, green +1 for a long), or with
+    against=True colour -d."""
+    kind, tfs = htf_dirs(spec)
+    want = -d if against else d
+    ok = pd.Series(True, index=b.index)
+    for t in tfs:
+        c = f"htf_{kind}_{t}"
+        ok &= (b[c] == want) if c in b else False
+    return ok.fillna(False).astype(bool)
+
+
+def htf_words(spec: str, exit_: bool = False) -> str:
+    kind, tfs = htf_dirs(spec)
+    which = "still-forming" if kind == "l" else "last closed"
+    s = f"trade only with the {which} {' + '.join(tfs)} candles (short when all red, long when all green)"
+    return s + ("; exit when they all turn the other colour" if exit_ else "")
 
 # ---------------------------------------------------------------- signals
 
@@ -329,6 +395,10 @@ def signals(b: pd.DataFrame, m: Model, d: int) -> dict:
         ex = ex | (c > vw)                       # back over VWAP ends the short thesis
     if m.greek != "none":
         entry = entry & greek_ok(b, m.greek, d)
+    if m.htf != "none":
+        entry = entry & htf_ok(b, m.htf, d)
+        if m.htf_exit:
+            ex = ex | htf_ok(b, m.htf, d, against=True)
     if m.gexit != "none":
         col = f"d_{m.gexit}"
         ex = ex | ((b[col] * d < 0).fillna(False) if col in b else False)
@@ -508,6 +578,8 @@ def describe(m: Model) -> str:
         out.append(f"enter only when {greek_words(m.greek)}")
     if m.gexit != "none":
         out.append(f"also exit when net {m.gexit} turns against the trade over 5 min (possible reversal)")
+    if m.htf != "none":
+        out.append(htf_words(m.htf, m.htf_exit))
     if m.dexit != "none":
         out.append("dynamic exit: " + dexit_words(m.dexit))
     out.append(f"{m.tf}-min bars; {side}; flat by 16:00")
@@ -714,6 +786,20 @@ def overlay(models: list[Model], greeks_cols: set) -> list[Model]:
     return out
 
 
+HTF_FILTERS = ("1h", "2h", "4h", "2h&1h", "4h&1h", "4h&2h", "4h&2h&1h")
+HTF_FILTERS = HTF_FILTERS + tuple(f"live:{x}" for x in HTF_FILTERS)
+
+
+def htf_overlay(models: list[Model]) -> list[Model]:
+    """Each higher-timeframe candle filter (closed and live; with and without the flip exit) on each given setting."""
+    out = []
+    for m in models:
+        for f in HTF_FILTERS:
+            for fx in (False, True):
+                out.append(Model(**{**asdict(m), "htf": f, "htf_exit": fx, "extra": {}}))
+    return out
+
+
 def spec_of(m: Model) -> str:
     """The model's settings as JSON (models.csv column `spec`), so a setting can be re-run on another day."""
     d = {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(m).items() if k != "extra"}
@@ -748,8 +834,11 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
                          stop=m.stop, reentry=m.reentry if m.family in ("stack_vwap", "regime_cross") else "",
                          level=m.level if m.family == "pullback" else "",
                          entry_band=f"{m.k:g}sd" if m.family == "band_break" else (f"{m.k:g}min" if m.family == "orb_vwap" else ""),
-                         greek_filter=m.greek, greek_exit=m.gexit, params=m.params(), description=describe(m),
-                         base_params=Model(**{**asdict(m), "greek": "none", "gexit": "none", "extra": {}}).params(),
+                         greek_filter=m.greek, greek_exit=m.gexit,
+                         htf_filter=m.htf + (" +flip exit" if m.htf_exit else "") if m.htf != "none" else "none",
+                         params=m.params(), description=describe(m),
+                         base_params=Model(**{**asdict(m), "greek": "none", "gexit": "none", "htf": "none",
+                                              "htf_exit": False, "extra": {}}).params(),
                          spec=spec_of(m),
                          **summarize(tr)))
         for x in tr:
@@ -758,8 +847,9 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
 
     for j, m in enumerate(models):
         one(j, m)
-    if default and has_g:
-        # stage 2: the greek filters and exits on the best base settings (one per distinct list of trades)
+    if default:
+        # stage 2: the greek filters and exits, and the higher-timeframe candle filters, on the best base settings
+        # (one per distinct list of trades)
         ranked = sorted(rows, key=lambda r: -r["net_usd"])
         seen, base = set(), []
         for r in ranked:
@@ -769,8 +859,11 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
                 base.append(m)
             if len(base) >= OVERLAY_TOP:
                 break
-        cols = {c for c in greeks.columns if greeks[c].notna().any()}
-        for j, m in enumerate(overlay(base, cols), start=len(models)):
+        extra = htf_overlay(base)
+        if has_g:
+            cols = {c for c in greeks.columns if greeks[c].notna().any()}
+            extra = overlay(base, cols) + extra
+        for j, m in enumerate(extra, start=len(models)):
             one(j, m)
     res = pd.DataFrame(rows)
     res = res.sort_values(["net_usd", "max_dd_usd"], ascending=[False, False], kind="stable").reset_index(drop=True)

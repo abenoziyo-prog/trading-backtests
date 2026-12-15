@@ -45,6 +45,8 @@ POINT = 50.0               # ES $ per point
 TICK = 0.25
 ENTRY_CUTOFF = 15          # minutes before 16:00 with no new entries
 
+GREEK_KEYS = ("gamma", "vanna", "vega", "delta", "charm")
+ROC_MIN = 5                # minutes for a greek's rate of change (d_<greek>)
 MA_SETS = ((9, 21, 50), (5, 13, 34), (8, 21, 55), (3, 8, 21), (5, 10, 20), (9, 20, 200), (13, 34, 89))
 
 
@@ -74,12 +76,16 @@ class Model:
     reentry: bool = True            # stack_vwap: re-enter while the condition holds; regime_cross: every cross
     level: str = "fast"             # pullback: fast, mid, sd1
     k: float = 1.0                  # band_break: entry band; orb_vwap: opening range minutes
-    greek: str = "none"             # none, gamma_neg, cell_amplify
+    greek: str = "none"             # greek entry filter: none, or tokens "greek:cond" joined by "&" (see greek_ok)
+    gexit: str = "none"             # greek exit: none, or a greek whose 5-min change turns against the trade
+    trig: str = "cross"             # swing: cross (fast crosses mid) or stack (full stack forms)
+    short_vwap: bool = True         # swing: shorts only below VWAP
+    long_vwap: bool = False         # swing: longs only above VWAP
     extra: dict = field(default_factory=dict)
 
     def params(self) -> str:
         p = [f"tf={self.tf}m", f"ma={self.ma}{'/'.join(map(str, self.lens))}", f"side={self.side}"]
-        if self.family in ("stack_vwap", "regime_cross", "band_break", "pullback"):
+        if self.family in ("stack_vwap", "regime_cross", "band_break", "pullback", "swing"):
             p.append(f"exit={self.exit}")
         if self.tp_sd is not None:
             p.append(f"tp={self.tp_sd:g}sd")
@@ -92,7 +98,11 @@ class Model:
             p.append(f"entry_band={self.k:g}sd")
         if self.family == "orb_vwap":
             p.append(f"range={self.k:g}min")
+        if self.family == "swing":
+            p.append(f"trigger={self.trig} short_below_vwap={self.short_vwap} long_above_vwap={self.long_vwap}")
         p.append(f"greek={self.greek}")
+        if self.gexit != "none":
+            p.append(f"greek_exit={self.gexit}")
         return " ".join(p)
 
 
@@ -121,7 +131,7 @@ def load_greeks(day: str, root: Path, symbol: str = "SPX") -> pd.DataFrame:
     f = gp.frame(symbol, day, root=Path(root), archive=Path("/nonexistent"))
     if f.empty:
         return pd.DataFrame()
-    keep = [c for c in ("gamma", "vanna", "cell_kind") if c in f]
+    keep = [c for c in GREEK_KEYS + ("cell_kind",) if c in f]
     g = f.set_index("t_ny")[keep]
     has = g["gamma"].notna() if "gamma" in g else pd.Series(False, index=g.index)
     return g[has]
@@ -180,6 +190,9 @@ def indicators(bars1: pd.DataFrame, day: str, tf: int, ma: str, lens: tuple, gre
         g = g.reindex(g.index.union(b.index)).ffill(limit=5).reindex(b.index)   # last value known at the bar's end
         for c in g:
             b[c] = g[c]
+        for c in GREEK_KEYS:                 # change over the last ROC_MIN minutes, known at the bar's end
+            if c in b:
+                b[f"d_{c}"] = pd.to_numeric(b[c], errors="coerce").diff(max(1, ROC_MIN // tf))
     return b
 
 
@@ -216,6 +229,12 @@ def signals(b: pd.DataFrame, m: Model, d: int) -> dict:
     elif m.family == "band_break":
         band = (b.vwap + d * m.k * b.sd) * s
         entry = _cross_below(c, band)
+    elif m.family == "swing":
+        # stop-and-reverse on the MA crosses: short the bearish cross, long the bullish one (side=both); each
+        # position is closed by the opposite cross (exit=fast_mid), which is also where the reverse trade starts
+        trig = _cross_below(fa, mi) if m.trig == "cross" else (bear_stack & ~bear_stack.shift(1, fill_value=False))
+        need = m.short_vwap if d < 0 else m.long_vwap
+        entry = trig & below_vwap if need else trig
     elif m.family == "orb_vwap":
         n = int(m.k)
         t0 = b.index[0] - pd.Timedelta(minutes=m.tf)
@@ -233,17 +252,49 @@ def signals(b: pd.DataFrame, m: Model, d: int) -> dict:
           "none": pd.Series(False, index=b.index)}[m.exit]
     if m.family in ("regime_cross", "band_break"):
         ex = ex | (c > vw)                       # back over VWAP ends the short thesis
-    # greek filter on entries
     if m.greek != "none":
-        if m.greek == "gamma_neg":
-            ok = b["gamma"] < 0 if "gamma" in b else pd.Series(False, index=b.index)
-        elif m.greek == "cell_amplify":
-            ok = (b["cell_kind"] == "amplify") if "cell_kind" in b else pd.Series(False, index=b.index)
-        else:
-            raise ValueError(m.greek)
-        entry = entry & ok.fillna(False).astype(bool)
+        entry = entry & greek_ok(b, m.greek, d)
+    if m.gexit != "none":
+        col = f"d_{m.gexit}"
+        ex = ex | ((b[col] * d < 0).fillna(False) if col in b else False)
     return {"entry": entry.fillna(False).to_numpy(bool), "exit": ex.fillna(False).to_numpy(bool),
             "tp": tp.to_numpy(float)}
+
+
+def greek_ok(b: pd.DataFrame, spec: str, d: int) -> pd.Series:
+    """True where every token of `spec` holds at the bar's close (False where the greek is not recorded).
+    Tokens "greek:cond", joined by "&": cond neg / pos = the level's sign; with / against = its 5-minute change goes
+    the trade's way (short: falling) or the other way; "cell:amplify" (or damp / fight) = the gamma x vanna grid cell.
+    Legacy names gamma_neg and cell_amplify still work."""
+    spec = {"gamma_neg": "gamma:neg", "cell_amplify": "cell:amplify"}.get(spec, spec)
+    ok = pd.Series(True, index=b.index)
+    for tok in spec.split("&"):
+        g, cond = tok.split(":")
+        if g == "cell":
+            x = (b["cell_kind"] == cond) if "cell_kind" in b else pd.Series(False, index=b.index)
+        elif cond in ("neg", "pos"):
+            v = pd.to_numeric(b[g], errors="coerce") if g in b else pd.Series(np.nan, index=b.index)
+            x = v < 0 if cond == "neg" else v > 0
+        elif cond in ("with", "against"):
+            v = b[f"d_{g}"] if f"d_{g}" in b else pd.Series(np.nan, index=b.index)
+            x = v * d > 0 if cond == "with" else v * d < 0
+        else:
+            raise ValueError(tok)
+        ok &= x.fillna(False).astype(bool)
+    return ok
+
+
+GREEK_WORDS = {"neg": "negative", "pos": "positive", "with": "moving with the trade over 5 min (falling for a short)",
+               "against": "moving against the trade over 5 min (rising for a short)"}
+
+
+def greek_words(spec: str) -> str:
+    spec = {"gamma_neg": "gamma:neg", "cell_amplify": "cell:amplify"}.get(spec, spec)
+    out = []
+    for tok in spec.split("&"):
+        g, cond = tok.split(":")
+        out.append(f"grid cell {cond}" if g == "cell" else f"net {g} {GREEK_WORDS[cond]}")
+    return " and ".join(out)
 
 
 def stop_level(m: Model, b: pd.DataFrame, i: int, entry: float, d: int) -> float:
@@ -328,7 +379,7 @@ def describe(m: Model) -> str:
     ma = m.ma.upper()
     f, mi, sl = m.lens
     stack = f"{ma} {f} < {mi} < {sl}"
-    side = "Short only" if m.side == "short" else "Short and long (long = mirror image)"
+    side = "Short only" if m.side == "short" else ("Short and long" if m.family == "swing" else "Short and long (long = mirror image)")
     exits = {"bull_stack": f"{ma} {f} > {mi} > {sl} (full bullish stack)", "fast_mid": f"{ma} {f} closes back above {ma} {mi}",
              "vwap": "a close back above VWAP", "slow": f"a close above {ma} {sl}", "none": ""}
     tp = f"take profit at VWAP - {m.tp_sd:g} SD" if m.tp_sd is not None else ""
@@ -350,13 +401,20 @@ def describe(m: Model) -> str:
         out = [f"Short a close under VWAP - {m.k:g} SD", "exit on a close back above VWAP"]
     elif m.family == "orb_vwap":
         out = [f"Short a close under the first {m.k:g}-minute range low while below VWAP"]
+    elif m.family == "swing":
+        trig = (f"{ma} {f} crosses under {ma} {mi}" if m.trig == "cross" else f"{ma} {f} < {mi} < {sl} forms")
+        out = [f"Short when {trig}" + (" while below VWAP" if m.short_vwap else "")]
+        if m.side == "both":
+            ltrig = (f"{ma} {f} crosses over {ma} {mi}" if m.trig == "cross" else f"{ma} {f} > {mi} > {sl} forms")
+            out.append(f"long when {ltrig}" + (" while above VWAP" if m.long_vwap else " (VWAP not required)"))
+        out.append(f"close each trade on the opposite {ma} {f}/{mi} cross (and reverse if the other side qualifies)")
     else:
         out = [m.family]
     out += [x for x in (tp, stop) if x]
-    if m.greek == "gamma_neg":
-        out.append("only when net dealer gamma is negative")
-    elif m.greek == "cell_amplify":
-        out.append("only when the gamma x vanna grid says amplify")
+    if m.greek != "none":
+        out.append(f"enter only when {greek_words(m.greek)}")
+    if m.gexit != "none":
+        out.append(f"also exit when net {m.gexit} turns against the trade over 5 min (possible reversal)")
     out.append(f"{m.tf}-min bars; {side}; flat by 16:00")
     return "; ".join(out)
 
@@ -379,9 +437,25 @@ def summarize(trades: list[dict]) -> dict:
 
 # ---------------------------------------------------------------- sweep
 
-def grid(greek_filters=("none", "gamma_neg", "cell_amplify")) -> list[Model]:
-    """Every model setting of the sweep."""
+GREEK_FILTERS = tuple(f"{g}:{c}" for g in GREEK_KEYS for c in ("neg", "pos", "with", "against")) + (
+    "gamma:neg&vega:neg", "gamma:neg&vega:with", "gamma:with&vega:with", "gamma:with&delta:with",
+    "vega:with&delta:with", "gamma:with&vanna:with", "gamma:neg&delta:with", "gamma:with&vega:with&delta:with",
+    "cell:amplify")
+GREEK_EXITS = ("none", "gamma", "vega", "delta", "vanna")
+OVERLAY_TOP = 150          # base settings (distinct trade lists) that get the greek filters and exits
+
+
+def grid(greek_filters=("none",)) -> list[Model]:
+    """Every base model setting of the sweep (greek filters are layered on the best of them in sweep())."""
     out: list[Model] = []
+    for tf, ma, lens in itertools.product((1, 5), ("ema", "wma"), MA_SETS):
+        for trig, sv, lv, side, stop in itertools.product(("cross", "stack"), (True, False), (True, False), ("short", "both"),
+                                                         ("none", "pts:10", "pts:15")):
+            if side == "short" and lv:
+                continue
+            for gk in greek_filters:
+                out.append(Model("swing", tf=tf, ma=ma, lens=lens, side=side, trig=trig, short_vwap=sv, long_vwap=lv,
+                                 exit="fast_mid", stop=stop, greek=gk))
     base = itertools.product((1, 5), ("ema", "wma"), MA_SETS, ("short", "both"), greek_filters)
     for tf, ma, lens, side, gk in base:
         kw = dict(tf=tf, ma=ma, lens=lens, side=side, greek=gk)
@@ -421,14 +495,141 @@ def benchmarks(bars1: pd.DataFrame, day: str, costs: Costs = Costs()) -> list[di
                  trades=1, net_pts=round(hi - lo, 2), net_usd=round((hi - lo) * POINT * n, 2))]
 
 
+def hindsight(bars1: pd.DataFrame, day: str, costs: Costs = Costs(), kmax: int = 5) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The most a trader could have made with perfect hindsight using at most k trades (k = 1..kmax), long or short,
+    on 1-minute closes, after the same costs per round trip. Not tradable: it is the ceiling the models aim at.
+    Returns (one row per k: trades, points, $; the trades of each k)."""
+    t0 = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=9, minutes=30)
+    b = bars1[(bars1.index > t0) & (bars1.index <= t0 + pd.Timedelta(hours=6, minutes=30))]
+    p = np.r_[b.open.iloc[0], b.close.to_numpy(float)] if len(b) else np.array([])
+    t = [b.index[0] - pd.Timedelta(minutes=1)] + list(b.index) if len(b) else []
+    n = len(p)
+    rt = 2 * costs.slip_pts + 2 * costs.commission / POINT          # points per round trip
+    rows, trs = [], []
+    for k in range(1, kmax + 1):
+        if n < 2:
+            break
+        neg = -1e18
+        # best[j][s]: best points after j completed trades, s = 0 flat, 1 long, 2 short; with back-pointers
+        best = np.full((n, k + 1, 3), neg)
+        prev = np.zeros((n, k + 1, 3, 2), dtype=int)
+        best[0, 0, 0] = 0.0
+        best[0, 0, 1] = -p[0]
+        best[0, 0, 2] = p[0]
+        for i in range(1, n):
+            for j in range(k + 1):
+                cand = [(best[i - 1, j, 0], (j, 0))]
+                if j > 0:
+                    cand += [(best[i - 1, j - 1, 1] + p[i] - rt, (j - 1, 1)), (best[i - 1, j - 1, 2] - p[i] - rt, (j - 1, 2))]
+                v, src = max(cand, key=lambda x: x[0])
+                best[i, j, 0], prev[i, j, 0] = v, src
+                for s_, sign in ((1, -1.0), (2, 1.0)):
+                    hold, open_ = best[i - 1, j, s_], best[i - 1, j, 0] + sign * p[i]
+                    if j < k and open_ > hold:
+                        best[i, j, s_], prev[i, j, s_] = open_, (j, 0)
+                    else:
+                        best[i, j, s_], prev[i, j, s_] = hold, (j, s_)
+        j = int(np.argmax(best[n - 1, :, 0]))
+        total = best[n - 1, j, 0]
+        # walk back
+        path, s_, i = [], 0, n - 1
+        exit_i = None
+        while i > 0:
+            pj, ps = prev[i, j, s_]
+            if s_ == 0 and ps in (1, 2):
+                exit_i, side = i, ps
+            if s_ in (1, 2) and ps == 0:
+                path.append((i, exit_i, s_))
+            j, s_, i = pj, ps, i - 1
+        if s_ in (1, 2):
+            path.append((0, exit_i, s_))
+        path = sorted(path)
+        for a, z, sd_ in path:
+            pts = (p[z] - p[a]) * (1 if sd_ == 1 else -1)
+            trs.append(dict(k=k, side="long" if sd_ == 1 else "short", entry_t=f"{t[a]:%H:%M}", entry=round(p[a], 2),
+                            exit_t=f"{t[z]:%H:%M}", exit=round(p[z], 2), pts=round(pts, 2),
+                            usd=round((pts - rt) * POINT * costs.contracts, 2)))
+        rows.append(dict(k=k, trades=len(path), net_pts=round(total, 2), net_usd=round(total * POINT * costs.contracts, 2)))
+    return pd.DataFrame(rows), pd.DataFrame(trs)
+
+
+def greek_regimes(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None) -> pd.DataFrame:
+    """How ES moved under each configuration of the greeks on `day` (1-minute bars, minutes with greeks only):
+    level signs (e.g. gamma - / vega -) and 5-minute directions of change (e.g. gamma falling / vega falling).
+    Per configuration: minutes, separate stretches, ES points per minute while in it, share of minutes ES fell, and
+    the mean ES change over the NEXT 15 minutes (does the configuration lead, or only describe the move?).
+    The last rows give, per greek, the correlation of its 5-minute change with ES's PAST 5-minute change and with the
+    NEXT 15-minute change: a greek that only mirrors price shows a high first number and ~0 for the second."""
+    if greeks is None or not len(greeks):
+        return pd.DataFrame()
+    b = indicators(bars1, day, 1, "ema", (9, 21, 50), greeks)
+    b = b[b["gamma"].notna()] if "gamma" in b else b.iloc[0:0]
+    if b.empty:
+        return pd.DataFrame()
+    chg = b.close.diff()
+    fwd = b.close.shift(-15) - b.close            # target only, never used by a model
+    past = b.close.diff(ROC_MIN)
+    have = [g for g in GREEK_KEYS if g in b and b[g].notna().any()]
+    sign = {g: np.where(b[g] < 0, "-", np.where(b[g] > 0, "+", "0")) for g in have}
+    dirn = {g: np.where(b[f"d_{g}"] < 0, "falling", np.where(b[f"d_{g}"] > 0, "rising", "flat")) for g in have}
+    configs = []
+    for combo in (("gamma", "vega"), ("gamma", "vanna"), ("gamma", "delta"), ("vega", "delta")):
+        if all(c in have for c in combo):
+            configs.append(("level signs " + " / ".join(combo), [f"{c} {''}" for c in combo],
+                            pd.Series([" / ".join(f"{c} {sign[c][i]}" for c in combo) for i in range(len(b))], index=b.index)))
+    for combo in (("gamma",), ("vega",), ("delta",), ("gamma", "vega"), ("gamma", "delta"), ("gamma", "vega", "delta")):
+        if all(c in have for c in combo):
+            configs.append(("5-min change " + " / ".join(combo), None,
+                            pd.Series([" / ".join(f"{c} {dirn[c][i]}" for c in combo) for i in range(len(b))], index=b.index)))
+    rows = []
+    for kind, _, lab in configs:
+        for name, idx in lab.groupby(lab).groups.items():
+            m = lab == name
+            stretches = int((m & ~m.shift(1, fill_value=False)).sum())
+            rows.append(dict(config=kind, regime=name, minutes=int(m.sum()), stretches=stretches,
+                             es_pts_per_min=round(float(chg[m].mean()), 3), es_pts_total=round(float(chg[m].sum()), 2),
+                             share_minutes_es_fell=round(float((chg[m] < 0).mean()), 3),
+                             next_15min_es_mean=round(float(fwd[m].mean()), 2), n_next_15min=int(fwd[m].notna().sum())))
+    for g in have:
+        dg = b[f"d_{g}"]
+        rows.append(dict(config="lead / lag", regime=f"{g}: 5-min change vs ES", minutes=int(dg.notna().sum()),
+                         corr_with_es_past_5min=_spearman(dg, past), corr_with_es_next_15min=_spearman(dg, fwd)))
+    return pd.DataFrame(rows)
+
+
+def _spearman(a: pd.Series, b: pd.Series) -> float:
+    x = pd.concat([a, b], axis=1).dropna()
+    if len(x) < 10:
+        return float("nan")
+    return round(float(x.iloc[:, 0].rank().corr(x.iloc[:, 1].rank())), 3)
+
+
+def overlay(models: list[Model], greeks_cols: set) -> list[Model]:
+    """The greek filters and greek exits applied to each given base setting (filters on greeks not recorded skipped)."""
+    out = []
+    for m in models:
+        for gf in ("none",) + GREEK_FILTERS:
+            need = {t.split(":")[0] for t in gf.split("&")} - {"none", "cell"} if gf != "none" else set()
+            if need - greeks_cols or (gf.startswith("cell") and "cell_kind" not in greeks_cols):
+                continue
+            for gx in GREEK_EXITS:
+                if (gf, gx) == ("none", "none") or (gx != "none" and gx not in greeks_cols):
+                    continue
+                out.append(Model(**{**asdict(m), "greek": gf, "gexit": gx, "extra": {}}))
+    return out
+
+
 def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, models: list[Model] | None = None,
           costs: Costs = Costs()) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run every model on `day`. Returns (results: one row per model, ranked by net $; trades: one row per trade)."""
     has_g = greeks is not None and len(greeks)
-    models = models if models is not None else grid(("none", "gamma_neg", "cell_amplify") if has_g else ("none",))
+    default = models is None
+    models = grid() if default else models
     cache: dict = {}
     rows, all_trades = [], []
-    for j, m in enumerate(models):
+    sigs: dict = {}
+
+    def one(j, m):
         key = (m.tf, m.ma, m.lens)
         if key not in cache:
             cache[key] = indicators(bars1, day, m.tf, m.ma, m.lens, greeks if has_g else None)
@@ -440,9 +641,29 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
                          stop=m.stop, reentry=m.reentry if m.family in ("stack_vwap", "regime_cross") else "",
                          level=m.level if m.family == "pullback" else "",
                          entry_band=f"{m.k:g}sd" if m.family == "band_break" else (f"{m.k:g}min" if m.family == "orb_vwap" else ""),
-                         greek_filter=m.greek, params=m.params(), description=describe(m), **summarize(tr)))
+                         greek_filter=m.greek, greek_exit=m.gexit, params=m.params(), description=describe(m),
+                         base_params=Model(**{**asdict(m), "greek": "none", "gexit": "none", "extra": {}}).params(),
+                         **summarize(tr)))
         for x in tr:
             all_trades.append(dict(model_id=mid, **x))
+        sigs[mid] = (tuple((x["side"], x["entry_t"], x["exit_t"]) for x in tr), m)
+
+    for j, m in enumerate(models):
+        one(j, m)
+    if default and has_g:
+        # stage 2: the greek filters and exits on the best base settings (one per distinct list of trades)
+        ranked = sorted(rows, key=lambda r: -r["net_usd"])
+        seen, base = set(), []
+        for r in ranked:
+            sig, m = sigs[r["model_id"]]
+            if sig and sig not in seen:
+                seen.add(sig)
+                base.append(m)
+            if len(base) >= OVERLAY_TOP:
+                break
+        cols = {c for c in greeks.columns if greeks[c].notna().any()}
+        for j, m in enumerate(overlay(base, cols), start=len(models)):
+            one(j, m)
     res = pd.DataFrame(rows)
     res = res.sort_values(["net_usd", "max_dd_usd"], ascending=[False, False], kind="stable").reset_index(drop=True)
     res.insert(0, "rank", np.arange(1, len(res) + 1))
@@ -483,3 +704,17 @@ def synthetic_day(day: str = "2026-12-14", seed: int = 7) -> pd.DataFrame:
     b = pd.DataFrame({"open": o, "high": h, "low": lo, "close": c, "volume": v}, index=t)
     b.index.name = "t_ny"
     return b
+
+
+def synthetic_greeks(bars1: pd.DataFrame, day: str = "2026-12-14", start: str = "10:43", seed: int = 3) -> pd.DataFrame:
+    """SYNTHETIC per-minute greeks for tests and --demo (gamma negative and tracking price, vega/delta noisy)."""
+    rng = np.random.default_rng(seed)
+    b = bars1[(bars1.index > pd.Timestamp(f"{day} {start}", tz=NY)) & (bars1.index <= pd.Timestamp(f"{day} 16:00", tz=NY))]
+    px = b.close - b.close.iloc[0]
+    g = pd.DataFrame({"gamma": -50e9 + 1e9 * px + rng.normal(0, 3e8, len(b)),
+                      "vanna": 2e9 + rng.normal(0, 2e8, len(b)).cumsum() * 0.1,
+                      "vega": -1e8 + 5e6 * px + rng.normal(0, 2e7, len(b)),
+                      "delta": 1e10 + 4e8 * px + rng.normal(0, 1e9, len(b)),
+                      "charm": rng.normal(0, 1e8, len(b))}, index=b.index)
+    g["cell_kind"] = np.where(px.diff(15) < 0, "amplify", "damp")
+    return g

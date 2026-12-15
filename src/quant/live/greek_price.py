@@ -124,7 +124,8 @@ def wma(x: pd.Series, n: int) -> pd.Series:
 
 def add_indicators(f: pd.DataFrame, bars: pd.DataFrame | None = None, wmas=WMAS) -> pd.DataFrame:
     """Session VWAP and weighted moving averages of the future on the minute frame, each value known at the minute's end.
-    vwap: from 09:30 New York each day, typical price (high + low + close) / 3 weighted by volume, from the 1-minute
+    vwap: from 09:30 New York each day (vwap_eth: from the 18:00 Globex open the evening before, as most futures
+    platforms draw it), typical price (high + low + close) / 3 weighted by volume, from the 1-minute
     archive `bars` (ld.es_1min: indexed by bar END). The recorder has no futures volume, so without the archive
     there is no VWAP (column empty, vwap_src 'none').
     wma_<n>: linearly weighted moving average of the last n 1-minute closes (weights 1..n, newest heaviest, as
@@ -132,7 +133,7 @@ def add_indicators(f: pd.DataFrame, bars: pd.DataFrame | None = None, wmas=WMAS)
     it covers the frame, else of the recorded minutes (es), which start at the map's 06:25 start; empty until n
     closes exist."""
     f = f.copy()
-    f["vwap"], f["vwap_src"] = np.nan, "none"
+    f["vwap"], f["vwap_eth"], f["vwap_src"] = np.nan, np.nan, "none"
     t = f.t_ny
     use_bars = bars is not None and len(bars) and "volume" in bars
     if use_bars:
@@ -142,14 +143,23 @@ def add_indicators(f: pd.DataFrame, bars: pd.DataFrame | None = None, wmas=WMAS)
         use_bars = len(b) > 0
     if use_bars:
         hm = b.index.hour * 60 + b.index.minute
-        rth = b[(hm > 9 * 60 + 30) & (hm <= 16 * 60)]
-        if len(rth):
-            day = rth.index.strftime("%Y-%m-%d")
-            pv = ((rth.high + rth.low + rth.close) / 3 * rth.volume).groupby(day).cumsum()
-            v = rth.volume.groupby(day).cumsum()
-            vw = (pv / v.where(v > 0))
-            f["vwap"] = vw.reindex(t).to_numpy()
-            f.loc[f.vwap.notna(), "vwap_src"] = "1min archive"
+        start = b.index - pd.Timedelta(minutes=1)                 # bar start
+        # cash session: bars ending 09:31..16:00, from the 09:30 open; Globex session: from 18:00 the evening before
+        # to 17:00 (its trade date is the date of bar start + 6 h). A session whose first bar is missing gets no VWAP.
+        for col, mask, key, first in (
+                ("vwap", (hm > 9 * 60 + 30) & (hm <= 16 * 60), start.strftime("%Y-%m-%d"), 9 * 60 + 31),
+                ("vwap_eth", np.ones(len(b), bool), (start + pd.Timedelta(hours=6)).strftime("%Y-%m-%d"), 18 * 60 + 1)):
+            x, k = b[mask], pd.Index(key)[mask]
+            if not len(x):
+                continue
+            pv = ((x.high + x.low + x.close) / 3 * x.volume).groupby(k).cumsum()
+            v = x.volume.groupby(k).cumsum()
+            vw = pv / v.where(v > 0)
+            m0 = x.index.hour * 60 + x.index.minute
+            begins = pd.Series(m0, index=x.index).groupby(k).transform("first")
+            vw = vw.where((begins - first).abs() <= 5)            # the session's first 5 minutes must be there
+            f[col] = vw.reindex(t).to_numpy()
+        f.loc[f.vwap.notna(), "vwap_src"] = "1min archive"
         closes = b.close
         cover = closes.reindex(t).notna().mean()
     else:

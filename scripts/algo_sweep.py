@@ -390,6 +390,7 @@ def main(argv=None) -> int:
     ap.add_argument("--contracts", type=int, default=1, help="ES contracts per trade (default 1)")
     ap.add_argument("--trades", type=int, default=50, help="write the trades of this many top settings")
     ap.add_argument("--demo", action="store_true", help="synthetic bars, no files needed")
+    ap.add_argument("--htf", action="store_true", help="also test the 1h/2h/4h candle filters on the best settings (off by default)")
     ap.add_argument("--replay", default=None, help="a models.csv / top_models.csv from an earlier run: re-run exactly "
                     "those settings on --day (no new search), keeping their model IDs")
     a = ap.parse_args(argv)
@@ -415,7 +416,7 @@ def main(argv=None) -> int:
     costs = am.Costs(slip_pts=a.slip, commission=a.commission, contracts=a.contracts)
     print(f"{len(day_bars)} bars on {a.day}; running about {len(am.grid()):,} base settings"
           + (f", then the greek filters and exits on the best {am.OVERLAY_TOP}" if greeks is not None else "")
-          + f", then the 1h/2h/4h candle filters on the best {am.OVERLAY_TOP}"
+          + (f", then the 1h/2h/4h candle filters on the best {am.OVERLAY_TOP}" if a.htf else "")
           + " (a few minutes) ...")
     if a.replay:
         src = pd.read_csv(a.replay)
@@ -430,7 +431,7 @@ def main(argv=None) -> int:
         prev = src.set_index("model_id").net_usd
         res["picked_day_net_usd"] = res.model_id.map(prev)
     else:
-        res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs)
+        res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs, htf=a.htf)
     bench = pd.DataFrame(am.benchmarks(bars, a.day, costs))
     hind, hind_tr = am.hindsight(bars, a.day, costs)
     regimes = am.greek_regimes(bars, a.day, greeks)

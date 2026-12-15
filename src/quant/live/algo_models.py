@@ -813,7 +813,7 @@ def from_spec(spec: str) -> Model:
 
 
 def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, models: list[Model] | None = None,
-          costs: Costs = Costs(), ids: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+          costs: Costs = Costs(), ids: list[str] | None = None, htf: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run every model on `day`. Returns (results: one row per model, ranked by net $; trades: one row per trade)."""
     has_g = greeks is not None and len(greeks)
     default = models is None
@@ -859,7 +859,7 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
                 base.append(m)
             if len(base) >= OVERLAY_TOP:
                 break
-        extra = htf_overlay(base)
+        extra = htf_overlay(base) if htf else []      # 1h/2h/4h candle filters: off by default (ari, 2026-12-15)
         if has_g:
             cols = {c for c in greeks.columns if greeks[c].notna().any()}
             extra = overlay(base, cols) + extra

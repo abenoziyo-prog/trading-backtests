@@ -86,3 +86,22 @@ def test_report_is_one_self_contained_page(tmp_path):
     data = json.loads(page.split('<script id="d" type="application/json">')[1].split("</script>")[0])
     assert len(data["es"]) == len(f) and {g["key"] for g in data["greeks"]} == set(gp.GREEKS)
     assert m.money(-1.5e9) == "-$1.50B" and m.money(float("nan")) == "–"
+
+
+def test_vwap_restarts_at_the_open_and_uses_only_finished_bars():
+    start = pd.date_range("2026-12-15 09:28", periods=6, freq="1min", tz=gp.NY)   # bar starts 09:28 .. 09:33
+    bars = pd.DataFrame(dict(open=1.0, high=[10, 10, 12, 14, 16, 18.0], low=[8, 8, 10, 12, 14, 16.0],
+                             close=[9, 9, 11, 13, 15, 17.0], volume=[50, 50, 100, 300, 100, 100.0]), index=start)
+    bars.index = (bars.index + pd.Timedelta(minutes=1)).tz_convert("UTC")              # as ld.es_1min: indexed by bar END
+    t = pd.date_range("2026-12-15 09:31", periods=3, freq="1min", tz=gp.NY)            # minute ends 09:31 .. 09:33
+    f = pd.DataFrame(dict(t_ny=t, es=[11.0, 13, 15]))
+    out = gp.add_indicators(f, bars, emas=(3,))
+    # 09:31 holds only the 09:30 bar; the 09:28 and 09:29 bars (before the open) are left out
+    assert out.vwap.iloc[0] == 11.0
+    assert np.isclose(out.vwap.iloc[1], (11 * 100 + 13 * 300) / 400)
+    assert (out.vwap_src == "1min archive").all()
+    # the EMA runs over every archive close, the pre-open bars included
+    ema = pd.Series([9, 9, 11, 13, 15, 17.0]).ewm(span=3, adjust=False).mean()
+    assert np.allclose(out.ema_3, ema.iloc[2:5])
+    none = gp.add_indicators(f, None, emas=(3,))
+    assert none.vwap.isna().all() and (none.vwap_src == "none").all() and none.ema_src.iloc[0] == "recorded minutes"

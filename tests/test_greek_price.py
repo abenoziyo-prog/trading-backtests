@@ -95,13 +95,14 @@ def test_vwap_restarts_at_the_open_and_uses_only_finished_bars():
     bars.index = (bars.index + pd.Timedelta(minutes=1)).tz_convert("UTC")              # as ld.es_1min: indexed by bar END
     t = pd.date_range("2026-12-15 09:31", periods=3, freq="1min", tz=gp.NY)            # minute ends 09:31 .. 09:33
     f = pd.DataFrame(dict(t_ny=t, es=[11.0, 13, 15]))
-    out = gp.add_indicators(f, bars, emas=(3,))
+    out = gp.add_indicators(f, bars, wmas=(3,))
     # 09:31 holds only the 09:30 bar; the 09:28 and 09:29 bars (before the open) are left out
     assert out.vwap.iloc[0] == 11.0
     assert np.isclose(out.vwap.iloc[1], (11 * 100 + 13 * 300) / 400)
     assert (out.vwap_src == "1min archive").all()
-    # the EMA runs over every archive close, the pre-open bars included
-    ema = pd.Series([9, 9, 11, 13, 15, 17.0]).ewm(span=3, adjust=False).mean()
-    assert np.allclose(out.ema_3, ema.iloc[2:5])
-    none = gp.add_indicators(f, None, emas=(3,))
-    assert none.vwap.isna().all() and (none.vwap_src == "none").all() and none.ema_src.iloc[0] == "recorded minutes"
+    # the WMA runs over every archive close, the pre-open bars included: weights 1, 2, 3 (newest heaviest)
+    c = [9, 9, 11, 13, 15, 17.0]
+    assert np.allclose(out.wma_3, [(c[i - 2] + 2 * c[i - 1] + 3 * c[i]) / 6 for i in (2, 3, 4)])
+    none = gp.add_indicators(f, None, wmas=(3,))
+    assert none.vwap.isna().all() and (none.vwap_src == "none").all() and none.wma_src.iloc[0] == "recorded minutes"
+    assert none.wma_3.isna().iloc[:2].all() and np.isclose(none.wma_3.iloc[2], (11 + 2 * 13 + 3 * 15) / 6)

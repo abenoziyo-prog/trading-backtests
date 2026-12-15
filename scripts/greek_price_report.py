@@ -8,7 +8,7 @@
 
 What is in the report (quant.live.greek_price does the numbers):
   1. ES price per minute with session VWAP (from 09:30, needs the 1-minute archive's volume: run
-     bots/schwab_archiver.py first) and EMA 9 / 21 / 50 of 1-minute closes, shaded blue where net dealer gamma is positive and red where negative, with the gamma
+     bots/schwab_archiver.py first) and weighted moving averages (WMA 9 / 21 / 50) of 1-minute closes, shaded blue where net dealer gamma is positive and red where negative, with the gamma
      flip and the vanna flip drawn on the future's price.
   2. A band with the gamma x vanna grid cell (the map's fast version): green-blue = both hedges lean against the
      move (damp), pink = both push with it (amplify), yellow = they fight. Faded = the move is under the flat line.
@@ -70,7 +70,7 @@ def chart_data(f: pd.DataFrame) -> dict:
         t=f.t_ny.dt.strftime("%H:%M").tolist(), day=f.day.tolist(), es=clean(f.es), hi=clean(f.es_hi), lo=clean(f.es_lo),
         gflip=clean(f.gamma_flip.fillna(f.gamma_flip_0dte)), vflip=clean(f.vanna_flip), iv=clean(f.atm_iv),
         lines=[dict(key="vwap", label="VWAP", vals=clean(f.vwap))] * bool(f.get("vwap", pd.Series(dtype=float)).notna().any())
-              + [dict(key=c, label=f"EMA {c[4:]}", vals=clean(f[c])) for c in f.columns if c.startswith("ema_") and c != "ema_src"],
+              + [dict(key=c, label=f"WMA {c[4:]}", vals=clean(f[c])) for c in f.columns if c.startswith("wma_") and c != "wma_src"],
         cell=[c if isinstance(c, str) else None for c in f.get("cell", pd.Series([None] * len(f)))],
         kind=[k if isinstance(k, str) else None for k in f.get("cell_kind", pd.Series([None] * len(f)))],
         weak=[bool(w) if isinstance(w, (bool, np.bool_)) else False for w in f.get("cell_weak", pd.Series([False] * len(f)))],
@@ -180,7 +180,7 @@ def render(f: pd.DataFrame, meta: dict, h: int = 15) -> str:
     return TEMPLATE.replace("%%TITLE%%", html.escape(title)).replace("%%BANNER%%", banner + small).replace(
         "%%META%%", html.escape(f"{meta['symbol']} options, greeks from {f.greeks_src.iloc[0]}, {len(f):,} minutes, {days} day(s), "
                                 f"VWAP {'from the 1-minute archive' if (f.vwap_src != 'none').any() else 'not available (no 1-minute ES archive with volume for these days)'}, "
-                                f"EMAs of {f.ema_src.iloc[0]}, "
+                                f"WMAs of {f.wma_src.iloc[0]}, "
                                 f"made {meta['made']}")).replace(
         "%%DATA%%", data.replace("</", "<\\/")).replace("%%REGIME%%", regime_table(rs, h)).replace("%%CELLS%%", cell_table(cs, h)).replace(
         "%%LEADLAG%%", lead_lag_table(ll)).replace("%%CC%%", ccs).replace("%%H%%", str(h)).replace(
@@ -410,7 +410,7 @@ def main() -> None:
     ap.add_argument("--scope", default="auto", choices=["auto", "all", "0dte"], help="greek totals over all expiries or today's only")
     ap.add_argument("--root", default=str(ld.REC), help="recorder folder (default data/schwab/gex/rec; the VM copy: data/schwab/gex_cloud/rec)")
     ap.add_argument("--archive", default=str(ld.ARCHIVE), help="folder with ES_1min.parquet (volume for VWAP; bots/schwab_archiver.py)")
-    ap.add_argument("--ema", default="9,21,50", help="EMA lengths in 1-minute bars (default 9,21,50)")
+    ap.add_argument("--wma", default="9,21,50", help="weighted moving average lengths in 1-minute bars (default 9,21,50)")
     ap.add_argument("--horizon", type=int, default=15, help="minutes ahead for the regime tables (default 15)")
     ap.add_argument("--all-hours", action="store_true", help="keep minutes outside 09:30-16:00 New York")
     ap.add_argument("--out", help="HTML file (default data/schwab/gex/reports/greek_price_<symbol>_<day>[_<to>].html)")
@@ -430,7 +430,7 @@ def main() -> None:
         return
     day = a.day or recorded[-1]
     f = gp.frame(sym, day, a.to, root=root, scope=a.scope, rth=not a.all_hours, archive=Path(a.archive),
-                 emas=tuple(int(n) for n in a.ema.split(",") if n))
+                 wmas=tuple(int(n) for n in a.wma.split(",") if n))
     if f.empty or f.es.notna().sum() < 2:
         sys.exit(f"no {sym} minutes with an ES price for {day}{' to ' + a.to if a.to else ''} under {root}")
     rng = day + (f" to {a.to}" if a.to else "")

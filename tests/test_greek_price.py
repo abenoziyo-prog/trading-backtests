@@ -1,6 +1,7 @@
 """ES price against the dealer greeks (quant.live.greek_price) and its HTML report (scripts/greek_price_report.py)."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -106,3 +107,31 @@ def test_vwap_restarts_at_the_open_and_uses_only_finished_bars():
     none = gp.add_indicators(f, None, wmas=(3,))
     assert none.vwap.isna().all() and (none.vwap_src == "none").all() and none.wma_src.iloc[0] == "recorded minutes"
     assert none.wma_3.isna().iloc[:2].all() and np.isclose(none.wma_3.iloc[2], (11 + 2 * 13 + 3 * 15) / 6)
+
+
+def test_yahoo_volume_fetch_keeps_the_contract_that_matches_the_recording(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("fetch_es_volume", ROOT / "scripts" / "fetch_es_volume.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    assert m.contracts("2026-12-14") == ["ESZ26.CME", "ESH27.CME"]
+    assert m.contracts("2026-12-19") == ["ESH27.CME", "ESM27.CME"]    # the day after December's 3rd Friday
+    rec = tmp_path / "rec"
+    gp.synthetic_recording(rec, days=("2026-12-15",))
+    real = pd.read_parquet(rec / "ES_1min.parquet")                     # the recording's own minutes, as Yahoo bars
+    real.index = real.index.tz_convert("America/Chicago")
+    real.columns = [c.title() for c in real.columns]
+
+    def fake(ticker, **kw):
+        if ticker == "ESZ26.CME":   # the expiring contract: 60 points off, thin volume
+            return real.assign(Close=real.Close + 60, Volume=5.0)
+        return real if ticker == "ESH27.CME" else pd.DataFrame()
+    import yfinance
+    monkeypatch.setattr(yfinance, "download", fake)
+    out = tmp_path / "yahoo"
+    monkeypatch.setattr(sys, "argv", ["x", "--day", "2026-12-15", "--root", str(rec), "--out", str(out)])
+    m.main()
+    saved = pd.read_parquet(out / "ES_1min.parquet")
+    assert len(saved) == len(real) and str(saved.index.tz) == gp.NY and saved.volume.iloc[0] > 5
+    assert pd.read_csv(out / "ES_1min_source.csv").ticker.iloc[0] == "ESH27.CME"
+    f = gp.frame("SPX", "2026-12-15", root=rec, archive=out)
+    assert f.vwap.notna().all() and (f.vwap_src == "1min archive").all()

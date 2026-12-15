@@ -81,6 +81,8 @@ class Model:
     greek: str = "none"             # greek entry filter: none, or tokens "greek:cond" joined by "&" (see greek_ok)
     gexit: str = "none"             # greek exit: none, or a greek whose 5-min change turns against the trade
     trig: str = "cross"             # swing: cross (fast crosses mid) or stack (full stack forms)
+    dexit: str = "none"             # dynamic exits, tokens joined by "&" (see DEXIT_WORDS): atr:k, sdtrail:k, bandstep,
+                                    # vwapsd:x, vwaprange:p, giveback:p
     short_vwap: bool = True         # swing: shorts only below VWAP
     long_vwap: bool = False         # swing: longs only above VWAP
     extra: dict = field(default_factory=dict)
@@ -103,6 +105,8 @@ class Model:
         if self.family == "swing":
             p.append(f"trigger={self.trig} short_below_vwap={self.short_vwap} long_above_vwap={self.long_vwap}")
         p.append(f"greek={self.greek}")
+        if self.dexit != "none":
+            p.append(f"dyn_exit={self.dexit}")
         if self.gexit != "none":
             p.append(f"greek_exit={self.gexit}")
         return " ".join(p)
@@ -163,6 +167,68 @@ def resample(bars: pd.DataFrame, tf: int) -> pd.DataFrame:
     return out
 
 
+ATR_N = 14
+RANGE_DAYS = 10           # prior sessions averaged for the typical cash-session range (vwaprange exits)
+
+
+def prior_range(bars1: pd.DataFrame, day: str, n: int = RANGE_DAYS) -> float:
+    """Mean 09:30-16:00 high-low range of up to n sessions before `day` in the 1-minute bars (NaN when none)."""
+    b = bars1[bars1.index < pd.Timestamp(day, tz=NY)]
+    if b.empty:
+        return float("nan")
+    hm = b.index.hour * 60 + b.index.minute
+    r = b[(hm > 9 * 60 + 30) & (hm <= 16 * 60)]
+    if r.empty:
+        return float("nan")
+    g = r.groupby(r.index.strftime("%Y-%m-%d"))
+    rng = (g.high.max() - g.low.min())[g.size() >= 300]
+    return float(rng.tail(n).mean()) if len(rng) else float("nan")
+
+
+DEXIT_WORDS = {
+    "atr": "ATR trailing stop: {k} x ATR(14) from the best price since entry",
+    "sdtrail": "SD trailing stop: {k} session SDs from the best close since entry",
+    "bandstep": "band-step stop: once price closes beyond a VWAP SD band, stop moves to the band one step back toward VWAP",
+    "vwapsd": "take profit when price is {k} SDs from VWAP",
+    "vwaprange": "take profit when price is {k} x the typical daily range (prior 10 sessions) from VWAP",
+    "giveback": "exit when open profit gives back {pct}% of its peak (once the peak is at least 1 ATR)",
+}
+
+
+def dexit_words(spec: str) -> str:
+    out = []
+    for tok in spec.split("&"):
+        name, _, k = tok.partition(":")
+        out.append(DEXIT_WORDS[name].format(k=k, pct=int(float(k or 0) * 100)))
+    return "; ".join(out)
+
+
+def dyn_levels(spec: str, b: pd.DataFrame, i: int, d: int, best_px: float, best_close: float, prev_stop: float,
+               prev_band: int) -> tuple[float, float, int]:
+    """Stop and target for the next bar from the dynamic exits, known at bar i's close. Stops only ever tighten.
+    Returns (stop, target, furthest band reached)."""
+    stop, tgt, band = prev_stop, np.nan, prev_band
+    vw, sd, atr, rng = b.vwap.iloc[i], b.sd.iloc[i], b.atr.iloc[i], b.avg_range.iloc[i]
+    tighter = (lambda a, c: c if not np.isfinite(a) else (min(a, c) if d < 0 else max(a, c)))
+    for tok in spec.split("&"):
+        name, _, k = tok.partition(":")
+        k = float(k) if k else 0.0
+        if name == "atr" and np.isfinite(atr):
+            stop = tighter(stop, best_px - d * k * atr)
+        elif name == "sdtrail" and np.isfinite(sd) and sd > 0:
+            stop = tighter(stop, best_close - d * k * sd)
+        elif name == "bandstep" and np.isfinite(sd) and sd > 0:
+            reached = int(np.floor(d * (b.close.iloc[i] - vw) / sd))          # bands crossed in the trade's direction
+            band = max(band, reached)
+            if band >= 1:
+                stop = tighter(stop, vw + d * (band - 1) * sd - d * TICK)
+        elif name == "vwapsd" and np.isfinite(sd):
+            tgt = vw + d * k * sd
+        elif name == "vwaprange" and np.isfinite(rng):
+            tgt = vw + d * k * rng
+    return stop, tgt, band
+
+
 def session_vwap(b: pd.DataFrame, day: str, warmup: int = None) -> tuple[pd.Series, pd.Series]:
     """VWAP from 09:30 of `day` and its volume-weighted standard deviation, on the bars given (typical price).
     The SD is left empty for the first `warmup` minutes (SD_WARMUP): right after the open it is close to zero, so
@@ -189,7 +255,10 @@ def indicators(bars1: pd.DataFrame, day: str, tf: int, ma: str, lens: tuple, gre
     for name, n in zip(("fast", "mid", "slow"), lens):
         b[name] = f(b.close, n)
     b["vwap"], b["sd"] = session_vwap(b, day)
+    tr = pd.concat([b.high - b.low, (b.high - b.close.shift(1)).abs(), (b.low - b.close.shift(1)).abs()], axis=1).max(axis=1)
+    b["atr"] = tr.ewm(alpha=1 / ATR_N, adjust=False, min_periods=ATR_N).mean()     # Wilder ATR, warmed on earlier bars
     t0 = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=9, minutes=30)
+    b["avg_range"] = prior_range(bars1, day)
     b = b[(b.index > t0) & (b.index <= t0 + pd.Timedelta(hours=6, minutes=30))].copy()
     if greeks is not None and len(greeks):
         g = greeks.sort_index()
@@ -331,6 +400,11 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
     trades: list[dict] = []
     pos, entry_px, entry_t, stop, tp_prev = 0, np.nan, None, np.nan, np.nan
     pend_entry, pend_exit = 0, False
+    dyn = m.dexit != "none"
+    gb = next((float(x.split(":")[1]) for x in m.dexit.split("&") if x.startswith("giveback:")), None) if dyn else None
+    best_px = best_close = peak = np.nan
+    band = 0
+    atr_v = b["atr"].to_numpy(float) if "atr" in b else np.full(len(b), np.nan)
 
     def close_trade(i, px, why, slip=True):
         nonlocal pos
@@ -350,6 +424,7 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
             entry_t = t[i]
             stop = stop_level(m, b, i, entry_px, pos)
             tp_prev = sig[pos]["tp"][i - 1] if i > 0 else np.nan
+            best_px, best_close, peak, band = entry_px, entry_px, 0.0, 0
         pend_entry = 0
         if pos:
             d = pos
@@ -369,6 +444,18 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
             if sig[pos]["exit"][i]:
                 pend_exit = True
             tp_prev = sig[pos]["tp"][i]
+            if dyn:
+                d = pos
+                best_px = min(best_px, lo[i]) if d < 0 else max(best_px, h[i])
+                best_close = min(best_close, cl[i]) if d < 0 else max(best_close, cl[i])
+                stop, tgt, band = dyn_levels(m.dexit, b, i, d, best_px, best_close, stop, band)
+                if np.isfinite(tgt):
+                    tp_prev = tgt if not np.isfinite(tp_prev) else (max(tp_prev, tgt) if d < 0 else min(tp_prev, tgt))
+                if gb is not None:
+                    open_pts = d * (cl[i] - entry_px)
+                    peak = max(peak, open_pts)
+                    if np.isfinite(atr_v[i]) and peak >= atr_v[i] and open_pts <= (1 - gb) * peak:
+                        pend_exit = True
         if last or t[i] >= cutoff:
             continue
         for d in dirs:
@@ -421,6 +508,8 @@ def describe(m: Model) -> str:
         out.append(f"enter only when {greek_words(m.greek)}")
     if m.gexit != "none":
         out.append(f"also exit when net {m.gexit} turns against the trade over 5 min (possible reversal)")
+    if m.dexit != "none":
+        out.append("dynamic exit: " + dexit_words(m.dexit))
     out.append(f"{m.tf}-min bars; {side}; flat by 16:00")
     return "; ".join(out)
 

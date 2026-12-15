@@ -43,7 +43,7 @@ CHANGE = 5                # minutes for the change (rate of change) of each gree
 MIN_DAYS = 10             # fewer separate days than this: descriptive only, no conclusion
 MIN_EPISODES = 20         # fewer separate stretches of one sign than this: descriptive only
 YEAR_MIN = 252 * 390      # cash minutes in a year, to annualise 1-minute volatility
-EMAS = (9, 21)            # EMA lengths in 1-minute bars on the price chart
+EMAS = (9, 21, 50)          # EMA lengths in 1-minute bars on the price chart
 # the grid cell's label -> what the two hedges do to the move (greek_matrix.cell)
 CELL_KIND = (("squeeze", "amplify"), ("Both push down", "amplify"), ("Both lean", "damp"), ("Flows fight", "fight"),
              ("One flow", "one"), ("No hedge", "none"))

@@ -8,7 +8,7 @@
 
 What is in the report (quant.live.greek_price does the numbers):
   1. ES price per minute with session VWAP (from 09:30, needs the 1-minute archive's volume: run
-     bots/schwab_archiver.py first) and EMA 9 / 21 of 1-minute closes, shaded blue where net dealer gamma is positive and red where negative, with the gamma
+     bots/schwab_archiver.py first) and EMA 9 / 21 / 50 of 1-minute closes, shaded blue where net dealer gamma is positive and red where negative, with the gamma
      flip and the vanna flip drawn on the future's price.
   2. A band with the gamma x vanna grid cell (the map's fast version): green-blue = both hedges lean against the
      move (damp), pink = both push with it (amplify), yellow = they fight. Faded = the move is under the flat line.
@@ -193,13 +193,13 @@ TEMPLATE = r"""<!DOCTYPE html>
 <style>
 .viz-root{color-scheme:light;--surface-1:#fff;--surface-2:#f6f6f6;--text-primary:#191919;--text-secondary:#666;--grid:#e6e6e6;
  --pos:#257de0;--neg:#ec4647;--pos-tint:rgba(37,125,224,.10);--neg-tint:rgba(236,70,71,.10);--price:#191919;
- --k-amplify:#3d3d3d;--k-damp:#c4c4c4;--k-fight:#878787;--k-other:#e6e6e6;--g-gamma:#f47230;--g-vanna:#00b894;--g-charm:#f2a600;--g-vega:#ee7fac;--g-delta:#008a17;--g-theta:#6a4ce2;--g-gamma_0dte:#7a7a7a;--l-vwap:#191919;--l-ema1:#666;--l-ema2:#a6a6a6;--vflip:#6a4ce2;--gflip:#191919;--banner:#fff6e0;--synth:#fde3e3}
+ --k-amplify:#3d3d3d;--k-damp:#c4c4c4;--k-fight:#878787;--k-other:#e6e6e6;--g-gamma:#f47230;--g-vanna:#00b894;--g-charm:#f2a600;--g-vega:#ee7fac;--g-delta:#008a17;--g-theta:#6a4ce2;--g-gamma_0dte:#7a7a7a;--l-vwap:#191919;--l-ema1:#a6a6a6;--l-ema2:#707070;--l-ema3:#3d3d3d;--vflip:#6a4ce2;--gflip:#191919;--banner:#fff6e0;--synth:#fde3e3}
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#222;
  --text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333;--pos:#338ced;--neg:#eb6263;--pos-tint:rgba(51,140,237,.16);--neg-tint:rgba(235,98,99,.16);
- --price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;--k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--l-vwap:#efefef;--l-ema1:#b5b5b5;--l-ema2:#7a7a7a;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}}
+ --price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;--k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--l-vwap:#efefef;--l-ema1:#6a6a6a;--l-ema2:#9a9a9a;--l-ema3:#d0d0d0;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}}
 :root[data-theme="dark"] .viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#222;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333;
  --pos:#338ced;--neg:#eb6263;--pos-tint:rgba(51,140,237,.16);--neg-tint:rgba(235,98,99,.16);--price:#efefef;--k-amplify:#e0e0e0;--k-damp:#5a5a5a;
- --k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--l-vwap:#efefef;--l-ema1:#b5b5b5;--l-ema2:#7a7a7a;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}
+ --k-fight:#9a9a9a;--k-other:#333;--g-gamma:#e76624;--g-vanna:#00a888;--g-charm:#d28e05;--g-vega:#e24d8b;--g-delta:#0aac23;--g-theta:#9887ef;--g-gamma_0dte:#9c9c9c;--l-vwap:#efefef;--l-ema1:#6a6a6a;--l-ema2:#9a9a9a;--l-ema3:#d0d0d0;--vflip:#9887ef;--gflip:#efefef;--banner:#3a3220;--synth:#4a2424}
 body{margin:0}
 .viz-root{background:var(--surface-1);color:var(--text-primary);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px 24px 48px;min-height:100vh;box-sizing:border-box}
 h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:32px 0 6px}p{max-width:900px}
@@ -291,7 +291,7 @@ for(const G of D.greeks){const b=document.createElement('button');b.setAttribute
  b.addEventListener('click',()=>{on.has(G.key)?on.delete(G.key):on.add(G.key);b.setAttribute('aria-pressed',on.has(G.key));draw()});chips.appendChild(b);
  const o=document.createElement('option');o.value=G.key;o.textContent=G.label;if(G.key===shadeKey)o.selected=true;sel.appendChild(o)}
 sel.addEventListener('change',()=>{shadeKey=sel.value;draw()});
-const LS={vwap:{c:'--l-vwap',w:2.2,d:'2 2'}};D.lines.filter(l=>l.key!=='vwap').forEach((l,i)=>LS[l.key]={c:i?'--l-ema2':'--l-ema1',w:1.4,d:i?'9 3':''});
+const LS={vwap:{c:'--l-vwap',w:2.2,d:'2 2'}};const ES_=[{c:'--l-ema1',w:1.4,d:''},{c:'--l-ema2',w:1.4,d:'9 3'},{c:'--l-ema3',w:1.8,d:''}];D.lines.filter(l=>l.key!=='vwap').forEach((l,i)=>LS[l.key]=ES_[Math.min(i,2)]);
 const lon=new Set(D.lines.map(l=>l.key));
 for(const L of D.lines){const b=document.createElement('button');b.setAttribute('aria-pressed','true');const k=document.createElement('i');
  k.style.borderTopColor=`var(${LS[L.key].c})`;if(LS[L.key].d)k.style.borderTopStyle='dashed';b.append(k,document.createTextNode(L.label));
@@ -410,7 +410,7 @@ def main() -> None:
     ap.add_argument("--scope", default="auto", choices=["auto", "all", "0dte"], help="greek totals over all expiries or today's only")
     ap.add_argument("--root", default=str(ld.REC), help="recorder folder (default data/schwab/gex/rec; the VM copy: data/schwab/gex_cloud/rec)")
     ap.add_argument("--archive", default=str(ld.ARCHIVE), help="folder with ES_1min.parquet (volume for VWAP; bots/schwab_archiver.py)")
-    ap.add_argument("--ema", default="9,21", help="EMA lengths in 1-minute bars (default 9,21)")
+    ap.add_argument("--ema", default="9,21,50", help="EMA lengths in 1-minute bars (default 9,21,50)")
     ap.add_argument("--horizon", type=int, default=15, help="minutes ahead for the regime tables (default 15)")
     ap.add_argument("--all-hours", action="store_true", help="keep minutes outside 09:30-16:00 New York")
     ap.add_argument("--out", help="HTML file (default data/schwab/gex/reports/greek_price_<symbol>_<day>[_<to>].html)")

@@ -12,7 +12,8 @@ Writes to reports/algo/<day>/ (or --out):
                    SUMMARY; HINDSIGHT TARGET (max PnL with at most 1..5 trades, perfect foresight: the ceiling);
                    TOP 20 MODELS (identical trade lists shown once; % of the 3-trade hindsight best);
                    BEST MODEL OF EACH TYPE; TOP 10 TRADES; TRADES OF THE MODELS ABOVE (PnL, running balance);
-                   GREEK FILTERS AND EXITS (does adding each one help the same setting?); GREEK REGIMES (ES moves
+                   GREEK FILTERS AND EXITS (does adding each one help the same setting?); HIGHER-TIMEFRAME
+                   CANDLE FILTERS (trade only with the 1h / 2h / 4h candle colours, on the best settings); GREEK REGIMES (ES moves
                    per greek configuration, lead/lag check); NESTED MODELS (one model per time window, handing
                    over to the next: the best schedule for 15 / 30 / 60-minute windows and 0..5 handovers, chosen
                    from the top 40 distinct models + the best of each type, and FLAT); MODELS USED IN THE
@@ -91,7 +92,10 @@ def greek_effect(res: pd.DataFrame) -> pd.DataFrame:
     g = res[(res.greek_filter != "none") | (res.greek_exit != "none")]
     if g.empty:
         return pd.DataFrame()
-    base = res[(res.greek_filter == "none") & (res.greek_exit == "none")].set_index("base_params").net_usd
+    if "htf_filter" in res:
+        g = g[g.htf_filter == "none"]
+    base = res[(res.greek_filter == "none") & (res.greek_exit == "none")
+               & (res.htf_filter == "none" if "htf_filter" in res else True)].set_index("base_params").net_usd
     g = g.assign(base_usd=g.base_params.map(base)).dropna(subset=["base_usd"])
     g = g.assign(diff=g.net_usd - g.base_usd)
     out = g.groupby(["greek_filter", "greek_exit"]).agg(
@@ -104,6 +108,29 @@ def greek_effect(res: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values("median_change_usd", ascending=False, ignore_index=True)
 
 
+def htf_effect(res: pd.DataFrame) -> pd.DataFrame:
+    """Each higher-timeframe candle filter against the very same setting without it."""
+    if "htf_filter" not in res:
+        return pd.DataFrame()
+    g = res[(res.htf_filter != "none") & (res.greek_filter == "none") & (res.greek_exit == "none")]
+    if g.empty:
+        return pd.DataFrame()
+    base = res[(res.htf_filter == "none") & (res.greek_filter == "none") & (res.greek_exit == "none")]
+    base = base.drop_duplicates("base_params").set_index("base_params")
+    g = g.assign(base_usd=g.base_params.map(base.net_usd), base_dd=g.base_params.map(base.max_dd_usd),
+                 base_trades=g.base_params.map(base.trades)).dropna(subset=["base_usd"])
+    g = g.assign(diff=g.net_usd - g.base_usd, dd=g.max_dd_usd - g.base_dd, dt=g.trades - g.base_trades)
+    out = g.groupby("htf_filter").agg(
+        settings=("diff", "size"), share_improved=("diff", lambda x: round(float((x > 0).mean()), 3)),
+        median_change_usd=("diff", "median"), median_dd_change_usd=("dd", "median"),
+        median_trades_removed=("dt", lambda x: float(-x.median()) + 0.0), median_net_usd=("net_usd", lambda x: round(float(x.median()), 2)),
+        best_net_usd=("net_usd", "max")).reset_index()
+    out["median_change_usd"] = out.median_change_usd.round(2) + 0.0
+    out["median_dd_change_usd"] = out.median_dd_change_usd.round(2) + 0.0
+    out["rule"] = out.htf_filter.map(lambda x: am.htf_words(x.split(" ")[0], "flip" in x))
+    return out.sort_values("median_change_usd", ascending=False, ignore_index=True)
+
+
 N_CANDIDATES = 40          # distinct top models that the nested schedules choose from (plus the best of each type)
 N_MATRIX = 12              # models in the A-then-B handover matrix
 
@@ -112,7 +139,8 @@ def candidates(res: pd.DataFrame, trades: pd.DataFrame, n: int = N_CANDIDATES) -
     d = distinct(res, trades)
     d = d[d.trades > 0].drop_duplicates("trade_list")
     d["uses_greeks"] = (d.greek_filter != "none") | (d.greek_exit != "none")
-    per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks"])
+    d["uses_htf"] = d.htf_filter != "none" if "htf_filter" in d else False
+    per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks", "uses_htf"])
     return pd.concat([d.head(n), per]).drop_duplicates("model_id").sort_values("net_usd", ascending=False)
 
 
@@ -274,8 +302,10 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
     sections.append((f"TOP {n_models} MODELS by PnL (settings with an identical list of trades are shown once)",
                      model_table(top, account, target)))
     d["uses_greeks"] = (d.greek_filter != "none") | (d.greek_exit != "none")
-    per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks"]).sort_values("net_usd", ascending=False)
-    sections.append(("BEST MODEL OF EACH TYPE (model type x timeframe x side x with / without greeks)",
+    d["uses_htf"] = d.htf_filter != "none" if "htf_filter" in d else False
+    per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks", "uses_htf"]).sort_values("net_usd", ascending=False)
+    sections.append(("BEST MODEL OF EACH TYPE (model type x timeframe x side x with / without greeks x with / without "
+                     "the 1h-4h candle filter)",
                      model_table(per, account, target)))
 
     if len(trades):
@@ -310,6 +340,15 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
                              "greek_filter": "Greek entry filter", "greek_exit": "Greek exit (5-min change turns against)",
                              "settings": "Settings tested", "share_improved": "Share where PnL improved",
                              "median_change_usd": "Median PnL change $", "best_net_usd": "Best PnL $"})))
+    he = htf_effect(res)
+    if len(he):
+        sections.append(("HIGHER-TIMEFRAME CANDLE FILTERS (1h / 2h / 4h): each one added to the best base settings, "
+                         "against the same setting without it (drawdown change > 0 = smaller drawdown)", he.rename(columns={
+                             "htf_filter": "Filter", "rule": "Rule", "settings": "Settings tested",
+                             "share_improved": "Share where PnL improved", "median_change_usd": "Median PnL change $",
+                             "median_dd_change_usd": "Median drawdown change $",
+                             "median_trades_removed": "Median trades removed", "median_net_usd": "Median PnL $",
+                             "best_net_usd": "Best PnL $"})))
     if len(regimes):
         sections.append(("GREEK REGIMES: how ES moved in each greek configuration (minutes with greeks only). Lead / "
                          "lag rows: a high correlation with the PAST 5 min and ~0 with the NEXT 15 min means the greek "
@@ -376,6 +415,7 @@ def main(argv=None) -> int:
     costs = am.Costs(slip_pts=a.slip, commission=a.commission, contracts=a.contracts)
     print(f"{len(day_bars)} bars on {a.day}; running about {len(am.grid()):,} base settings"
           + (f", then the greek filters and exits on the best {am.OVERLAY_TOP}" if greeks is not None else "")
+          + f", then the 1h/2h/4h candle filters on the best {am.OVERLAY_TOP}"
           + " (a few minutes) ...")
     if a.replay:
         src = pd.read_csv(a.replay)

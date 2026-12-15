@@ -110,6 +110,10 @@ Every number carries its sample size, and below 10 separate days the page says i
     python scripts/greek_price_report.py --day 2026-12-15 --to 2026-12-19 --root data/schwab/gex_cloud/rec
     python scripts/greek_price_report.py --demo        # SYNTHETIC data, to see the layout
 
+No Schwab archive for a day? `python scripts/fetch_es_volume.py --day 2026-12-14` takes 1-minute ES bars with volume
+from Yahoo (last ~30 days), keeps the contract whose prices match the recording, and writes `data/yahoo/ES_1min.parquet`;
+then add `--archive data/yahoo` to the report.
+
 The numbers live in `quant.live.greek_price` (`frame`, `lead_lag`, `regime_stats`, `cell_stats`, `cross_corr`).
 Reports go to `data/schwab/gex/reports/`.
 

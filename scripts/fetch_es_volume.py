@@ -99,7 +99,8 @@ def main() -> None:
     ap.add_argument("--max-gap", type=float, default=2.0, help="largest median price gap accepted, points (default 2)")
     a = ap.parse_args()
     last = a.to or a.day
-    start, end = pd.Timestamp(a.day), pd.Timestamp(last) + pd.Timedelta(days=1)
+    # from the day before, so the Globex session (opens 18:00 New York the evening before) is complete
+    start, end = pd.Timestamp(a.day) - pd.Timedelta(days=1), pd.Timestamp(last) + pd.Timedelta(days=1)
     rec = gp.frame(a.symbol, a.day, a.to, root=Path(a.root), rth=False, archive=Path("/nonexistent"))
     if rec.empty:
         print(f"note: no recorded {a.symbol} minutes under {a.root}, so the contract cannot be checked")

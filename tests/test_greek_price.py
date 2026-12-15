@@ -135,3 +135,19 @@ def test_yahoo_volume_fetch_keeps_the_contract_that_matches_the_recording(tmp_pa
     assert pd.read_csv(out / "ES_1min_source.csv").ticker.iloc[0] == "ESH27.CME"
     f = gp.frame("SPX", "2026-12-15", root=rec, archive=out)
     assert f.vwap.notna().all() and (f.vwap_src == "1min archive").all()
+
+
+def test_globex_vwap_starts_at_18_the_evening_before_and_needs_its_first_bar():
+    start = pd.date_range("2026-12-13 18:00", "2026-12-14 09:59", freq="1min", tz=gp.NY)
+    px = np.linspace(100, 110, len(start))
+    bars = pd.DataFrame(dict(open=px, high=px, low=px, close=px, volume=1.0), index=start)
+    bars.loc[bars.index >= "2026-12-14 09:30", "volume"] = 3.0
+    bars.index = (bars.index + pd.Timedelta(minutes=1)).tz_convert("UTC")
+    t = pd.date_range("2026-12-14 09:31", periods=29, freq="1min", tz=gp.NY)
+    out = gp.add_indicators(pd.DataFrame(dict(t_ny=t, es=px[-29:])), bars, wmas=())
+    seen = bars[bars.index <= t[-1].tz_convert("UTC")]
+    assert np.isclose(out.vwap_eth.iloc[-1], np.average(seen.close, weights=seen.volume))
+    cash = seen[seen.index > pd.Timestamp("2026-12-14 09:30", tz=gp.NY)]
+    assert np.isclose(out.vwap.iloc[-1], np.average(cash.close, weights=cash.volume))
+    late = gp.add_indicators(pd.DataFrame(dict(t_ny=t, es=px[-29:])), bars.iloc[60:], wmas=())   # missing 18:00-19:00
+    assert late.vwap_eth.isna().all() and late.vwap.notna().all()

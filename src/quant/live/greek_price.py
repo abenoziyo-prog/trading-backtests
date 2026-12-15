@@ -43,7 +43,7 @@ CHANGE = 5                # minutes for the change (rate of change) of each gree
 MIN_DAYS = 10             # fewer separate days than this: descriptive only, no conclusion
 MIN_EPISODES = 20         # fewer separate stretches of one sign than this: descriptive only
 YEAR_MIN = 252 * 390      # cash minutes in a year, to annualise 1-minute volatility
-EMAS = (9, 21, 50)          # EMA lengths in 1-minute bars on the price chart
+WMAS = (9, 21, 50)        # weighted moving average lengths in 1-minute bars on the price chart
 # the grid cell's label -> what the two hedges do to the move (greek_matrix.cell)
 CELL_KIND = (("squeeze", "amplify"), ("Both push down", "amplify"), ("Both lean", "damp"), ("Flows fight", "fight"),
              ("One flow", "one"), ("No hedge", "none"))
@@ -61,11 +61,11 @@ def _minute(df: pd.DataFrame, t: str = "t_recv_utc") -> pd.Series:
 
 
 def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto", rth: bool = True,
-          archive: Path = ld.ARCHIVE, emas=EMAS) -> pd.DataFrame:
+          archive: Path = ld.ARCHIVE, wmas=WMAS) -> pd.DataFrame:
     """One row per minute over the New York days start..end (see the module text). Columns: day, es, es_hi, es_lo,
     one column per GREEKS key present, gamma_flip / vanna_flip / gamma_flip_0dte on the future, atm_iv, cell (label),
     cell_kind, cell_weak, greeks_src. `scope`: all (all-expiries totals), 0dte, or auto (all when recorded).
-    `rth`: keep 09:30-16:00 only. Also vwap and ema_<n> (add_indicators; `archive` holds the 1-minute ES bars with
+    `rth`: keep 09:30-16:00 only. Also vwap and wma_<n> (add_indicators; `archive` holds the 1-minute ES bars with
     volume). Empty when nothing was recorded."""
     s = ld.read("snap", symbol, start, end, root=root)
     if s.empty:
@@ -106,7 +106,7 @@ def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto"
     out = out.reset_index().rename(columns={"t": "t_ny"})
     out["day"] = out.t_ny.dt.strftime("%Y-%m-%d")
     fut = ld.FUTURE.get(symbol.replace("$", ""), "ES")
-    out = add_indicators(out, ld.es_1min(fut, archive), emas)
+    out = add_indicators(out, ld.es_1min(fut, archive), wmas)
     if rth:
         hm = out.t_ny.dt.hour * 60 + out.t_ny.dt.minute
         out = out[(hm > 9 * 60 + 30) & (hm <= 16 * 60)]   # minute ends 09:31..16:00
@@ -116,14 +116,21 @@ def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto"
     return add_returns(out.reset_index(drop=True))
 
 
-def add_indicators(f: pd.DataFrame, bars: pd.DataFrame | None = None, emas=EMAS) -> pd.DataFrame:
-    """Session VWAP and EMAs of the future on the minute frame, each value known at the minute's end.
+def wma(x: pd.Series, n: int) -> pd.Series:
+    """Linearly weighted moving average: sum(w_i * x_i) / sum(w_i) over the last n values, w = 1..n (oldest to newest)."""
+    w = np.arange(1, n + 1, dtype=float)
+    return x.rolling(n).apply(lambda v: float(np.dot(v, w) / w.sum()), raw=True)
+
+
+def add_indicators(f: pd.DataFrame, bars: pd.DataFrame | None = None, wmas=WMAS) -> pd.DataFrame:
+    """Session VWAP and weighted moving averages of the future on the minute frame, each value known at the minute's end.
     vwap: from 09:30 New York each day, typical price (high + low + close) / 3 weighted by volume, from the 1-minute
     archive `bars` (ld.es_1min: indexed by bar END). The recorder has no futures volume, so without the archive
     there is no VWAP (column empty, vwap_src 'none').
-    ema_<n>: exponential average of 1-minute closes (span n, no reset at the day boundary): of the archive's closes
-    (every minute, overnight included) when it covers the frame, else of the recorded minutes (es), which start at
-    the map's 06:25 start, so the first n minutes of a day are still warming up."""
+    wma_<n>: linearly weighted moving average of the last n 1-minute closes (weights 1..n, newest heaviest, as
+    ThinkorSwim's WMA; no reset at the day boundary): of the archive's closes (every minute, overnight included) when
+    it covers the frame, else of the recorded minutes (es), which start at the map's 06:25 start; empty until n
+    closes exist."""
     f = f.copy()
     f["vwap"], f["vwap_src"] = np.nan, "none"
     t = f.t_ny
@@ -147,12 +154,12 @@ def add_indicators(f: pd.DataFrame, bars: pd.DataFrame | None = None, emas=EMAS)
         cover = closes.reindex(t).notna().mean()
     else:
         cover = 0.0
-    for n in emas:
+    for n in wmas:
         if use_bars and cover >= 0.9:
-            f[f"ema_{n}"] = closes.ewm(span=n, adjust=False).mean().reindex(t).to_numpy()
+            f[f"wma_{n}"] = wma(closes, n).reindex(t).to_numpy()
         else:
-            f[f"ema_{n}"] = f.es.ewm(span=n, adjust=False).mean()
-    f["ema_src"] = "1min archive" if use_bars and cover >= 0.9 else "recorded minutes"
+            f[f"wma_{n}"] = wma(f.es, n).to_numpy()
+    f["wma_src"] = "1min archive" if use_bars and cover >= 0.9 else "recorded minutes"
     return f
 
 

@@ -102,11 +102,14 @@ def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto"
         for k, (_, _, scol, _) in GREEKS.items():
             if k != "gamma_0dte" and scol in last:
                 out[k] = last[scol]
+    out["es_src"] = "recorded"
+    fut = ld.FUTURE.get(symbol.replace("$", ""), "ES")
+    bars = ld.es_1min(fut, archive)
+    out = fill_price(out, bars, ld.days_of(start, end))
     out["greeks_src"] = "all expiries" if use_term else "0DTE"
     out = out.reset_index().rename(columns={"t": "t_ny"})
     out["day"] = out.t_ny.dt.strftime("%Y-%m-%d")
-    fut = ld.FUTURE.get(symbol.replace("$", ""), "ES")
-    out = add_indicators(out, ld.es_1min(fut, archive), wmas)
+    out = add_indicators(out, bars, wmas)
     if rth:
         hm = out.t_ny.dt.hour * 60 + out.t_ny.dt.minute
         out = out[(hm > 9 * 60 + 30) & (hm <= 16 * 60)]   # minute ends 09:31..16:00
@@ -114,6 +117,23 @@ def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto"
     for c in [k for k in GREEKS if k in out] + ["es", "es_hi", "es_lo", "gamma_flip", "vanna_flip", "gamma_flip_0dte", "atm_iv"]:
         out[c] = pd.to_numeric(out[c], errors="coerce")
     return add_returns(out.reset_index(drop=True))
+
+
+def fill_price(out: pd.DataFrame, bars: pd.DataFrame | None, days: list[str]) -> pd.DataFrame:
+    """Add the minutes of `days` the recorder missed (e.g. before it started) from the 1-minute archive `bars`
+    (ld.es_1min, indexed by bar END): es = close, es_hi / es_lo = the bar's high / low, es_src '1min archive', every
+    greek, flip and cell empty. Recorded minutes are never replaced. `out` is indexed by minute end (New York)."""
+    if bars is None or not len(bars) or "close" not in bars:
+        return out
+    b = bars.copy()
+    b.index = b.index.tz_convert(NY)
+    b = b[pd.Index(b.index.strftime("%Y-%m-%d")).isin(days) & ~b.index.isin(out.index) & b["close"].notna()]
+    if not len(b):
+        return out
+    add = pd.DataFrame({"es": b["close"].astype(float), "es_hi": b.get("high", b["close"]).astype(float),
+                        "es_lo": b.get("low", b["close"]).astype(float), "es_src": "1min archive"}, index=b.index)
+    add.index.name = out.index.name
+    return pd.concat([out, add]).sort_index()
 
 
 def wma(x: pd.Series, n: int) -> pd.Series:

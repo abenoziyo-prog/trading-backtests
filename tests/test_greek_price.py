@@ -151,3 +151,23 @@ def test_globex_vwap_starts_at_18_the_evening_before_and_needs_its_first_bar():
     assert np.isclose(out.vwap.iloc[-1], np.average(cash.close, weights=cash.volume))
     late = gp.add_indicators(pd.DataFrame(dict(t_ny=t, es=px[-29:])), bars.iloc[60:], wmas=())   # missing 18:00-19:00
     assert late.vwap_eth.isna().all() and late.vwap.notna().all()
+
+
+def test_minutes_the_recorder_missed_get_the_es_price_from_the_1min_archive(tmp_path):
+    gp.synthetic_recording(tmp_path, days=("2026-12-15",))
+    for stream in ("snap", "term_exp"):   # the recorder started at 11:00: drop its 09:xx and 10:xx files
+        for hh in ("09", "10"):
+            (tmp_path / stream / "SPX" / "2026-12-15" / f"{hh}.parquet").unlink()
+    f = gp.frame("SPX", "2026-12-15", root=tmp_path, archive=tmp_path)
+    assert len(f) == 390 and f.t_ny.dt.strftime("%H:%M").iloc[0] == "09:31"
+    early = f.t_ny.dt.hour * 60 + f.t_ny.dt.minute <= 11 * 60
+    assert (f.es_src[early] == "1min archive").all() and (f.es_src[~early] == "recorded").all()
+    assert f.loc[early, gp.greek_keys(f)].isna().all().all() and f.loc[~early, "gamma"].notna().all()
+    bars = pd.read_parquet(tmp_path / "ES_1min.parquet")   # indexed by bar start: the 09:30 bar ends 09:31
+    assert f.es.iloc[0] == bars.close.iloc[0] and f.es_hi.iloc[0] == bars.high.iloc[0]
+    assert f.vwap.iloc[0] > 0 and f.fwd_1m.iloc[0] == f.fwd_1m.iloc[0]   # VWAP and returns run from 09:31
+    # the stats only count minutes with greeks, and the page says where the early prices came from
+    rs = gp.regime_stats(f, 15)
+    assert rs[rs.greek == "gamma"].minutes.sum() == (~early).sum()
+    page = report_module().render(f, dict(range="2026-12-15", symbol="SPX", made="now"))
+    assert "from the 1-minute archive for 90 minutes" in page

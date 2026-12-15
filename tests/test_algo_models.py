@@ -115,12 +115,12 @@ def test_script_demo_writes_the_csvs(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     # a small grid keeps the test fast
-    orig = am.grid
-    am.grid = lambda *a, **k: orig(("none",))[:300]
+    orig, top = am.grid, am.OVERLAY_TOP
+    am.grid, am.OVERLAY_TOP = (lambda *a, **k: orig()[::25]), 2
     try:
         assert mod.main(["--demo", "--out", str(tmp_path)]) == 0
     finally:
-        am.grid = orig
+        am.grid, am.OVERLAY_TOP = orig, top
     for f in ("models.csv", "top_models.csv", "families.csv"):
         assert (tmp_path / f).exists()
     m = pd.read_csv(tmp_path / "models.csv")
@@ -132,16 +132,19 @@ def test_sheet_csv_has_sections_pnl_and_top_10_trades(tmp_path):
     spec = importlib.util.spec_from_file_location("algo_sweep", ROOT / "scripts" / "algo_sweep.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    orig = am.grid
-    am.grid = lambda *a, **k: orig(("none",))[:300]
+    orig, top = am.grid, am.OVERLAY_TOP
+    am.grid, am.OVERLAY_TOP = (lambda *a, **k: orig()[::25]), 2
     try:
         assert mod.main(["--demo", "--out", str(tmp_path), "--account", "25000"]) == 0
     finally:
-        am.grid = orig
+        am.grid, am.OVERLAY_TOP = orig, top
     rows = list(csv.reader(open(tmp_path / "algo_2026-12-14.csv")))
     titles = [r[0] for i, r in enumerate(rows) if r and (i == 0 or not rows[i - 1])]
     assert titles[0] == "SUMMARY" and any(x.startswith("TOP 10 TRADES") for x in titles)
-    assert any(x.startswith("TOP MODELS") for x in titles) and "TRADES OF THE TOP MODELS" in titles
+    for want in ("HINDSIGHT TARGET", "TOP 20 MODELS", "BEST MODEL OF EACH TYPE", "TRADES OF THE MODELS ABOVE",
+                 "GREEK FILTERS AND EXITS", "GREEK REGIMES"):
+        assert any(x.startswith(want) for x in titles), want
+    assert not any("Settings with this trade" in r for r in rows)
     i = next(i for i, r in enumerate(rows) if r and r[0].startswith("TOP 10 TRADES"))
     head = rows[i + 1]
     assert "PnL $" in head and "PnL % of account" in head
@@ -156,3 +159,53 @@ def test_sheet_csv_has_sections_pnl_and_top_10_trades(tmp_path):
     assert np.isclose(float(body[0][head.index("PnL % of account")]), pnl[0] / 25000 * 100, atol=1e-3)
     t = pd.read_csv(tmp_path / "trades.csv")
     assert {"pnl_usd", "pnl_pct", "balance_usd"} <= set(t.columns)
+
+
+def test_hindsight_matches_brute_force():
+    rng = np.random.default_rng(1)
+    rt = 2 * 0.25 + 2 * 2.5 / 50
+    for _ in range(10):
+        c = 100 + np.cumsum(rng.normal(0, 1, 10))
+        b = bars_from(c)
+        p = np.r_[b.open.iloc[0], c]
+        n = len(p)
+        best1 = max(0, max(abs(p[z] - p[a]) - rt for a in range(n) for z in range(a + 1, n)))
+        best2 = best1
+        for a in range(n):
+            for z in range(a + 1, n):
+                for a2 in range(z + 1, n):
+                    for z2 in range(a2 + 1, n):
+                        best2 = max(best2, abs(p[z] - p[a]) + abs(p[z2] - p[a2]) - 2 * rt)
+        rows, trs = am.hindsight(b, DAY, am.Costs(), kmax=2)
+        assert abs(rows.net_pts[0] - best1) < 0.01 and abs(rows.net_pts[1] - best2) < 0.01
+        for k in (1, 2):
+            assert abs((trs[trs.k == k].pts - rt).sum() - rows.net_pts[k - 1]) < 0.05
+
+
+def test_swing_shorts_flips_long_and_reshorts():
+    # down, up, down: a both-sides swing model takes short, long, short
+    closes = np.r_[np.full(60, 100.0), 100 - np.arange(1, 101) * 0.2, 80 + np.arange(1, 81) * 0.2,
+                   96 - np.arange(1, 91) * 0.2]
+    b = bars_from(closes)
+    ind = am.indicators(b, DAY, 1, "ema", (3, 8, 21), None)
+    tr = am.run(ind, am.Model("swing", lens=(3, 8, 21), side="both", short_vwap=False, exit="fast_mid"))
+    sides = [x["side"] for x in tr]
+    assert sides[:3] == ["short", "long", "short"] and sum(x["usd"] for x in tr) > 0
+    # the long starts on the bar the short ends (stop-and-reverse)
+    assert tr[1]["entry_t"] == tr[0]["exit_t"]
+
+
+def test_greek_filter_tokens_and_exit():
+    b = am.synthetic_day(DAY)
+    g = am.synthetic_greeks(b, DAY)
+    ind = am.indicators(b, DAY, 1, "ema", (9, 21, 50), g)
+    assert "d_gamma" in ind and "d_vega" in ind
+    ok = am.greek_ok(ind, "gamma:neg&vega:with", -1)
+    exp = (ind.gamma < 0) & (ind.d_vega < 0)
+    assert (ok == exp.fillna(False)).all()
+    assert (am.greek_ok(ind, "gamma:with", 1) == (ind.d_gamma > 0).fillna(False)).all()
+    m = am.Model("swing", side="short", short_vwap=False, gexit="gamma")
+    ex = am.signals(ind, m, -1)["exit"]
+    assert ex[(ind.d_gamma > 0).to_numpy()].all()
+    r = am.greek_regimes(b, DAY, g)
+    assert {"level signs gamma / vega", "5-min change gamma / vega", "lead / lag"} <= set(r.config)

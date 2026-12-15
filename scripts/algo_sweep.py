@@ -6,14 +6,18 @@ write what each setting would have made after costs. quant.live.algo_models has 
     python scripts/algo_sweep.py --demo                                          # SYNTHETIC bars, to see the output
 
 Writes to reports/algo/<day>/ (or --out):
-  algo_<day>.csv   ONE comma-separated file for Google Sheets (File > Import), in sections: SUMMARY (account,
-                   costs, benchmarks), TOP 10 TRADES, TOP MODELS (best setting of each model type, PnL and % of the
-                   account), TRADES OF THE TOP MODELS (PnL per trade, running account balance), MODEL TYPES
-  models.csv       every setting, ranked by net $ (1 contract, after costs), with its parameters, trade count,
-                   win rate, max drawdown; the two benchmark rows (short open->close, hindsight high->low) on top
-  top_models.csv   the best setting of each family x timeframe x side x greek filter: the "various models" view
-  families.csv     per family and timeframe: settings run, share profitable, median / best / worst net $
-  trades.csv       every trade of the top --trades settings and of each top_models row
+  algo_<day>.csv   ONE comma-separated file for Google Sheets (File > Import), in sections:
+                   SUMMARY; HINDSIGHT TARGET (max PnL with at most 1..5 trades, perfect foresight: the ceiling);
+                   TOP 20 MODELS (identical trade lists shown once; % of the 3-trade hindsight best);
+                   BEST MODEL OF EACH TYPE; TOP 10 TRADES; TRADES OF THE MODELS ABOVE (PnL, running balance);
+                   GREEK FILTERS AND EXITS (does adding each one help the same setting?); GREEK REGIMES (ES moves
+                   per greek configuration, lead/lag check); MODEL TYPES
+  models.csv, top_models.csv, families.csv, trades.csv   the raw tables
+
+Model types: swing (stop-and-reverse on the MA crosses: short, flip long, re-short), stack_vwap, regime_cross,
+pullback, band_break, orb_vwap. With --root, the best 150 base settings are re-run with every greek filter (level
+sign, or 5-minute change with / against the trade, alone or paired, e.g. gamma negative and vega negative) and every
+greek exit (leave when a greek's 5-minute change turns against the trade).
 
 ONE DAY IS ONE SAMPLE. Picking the best of thousands of settings on the day they are scored is curve fitting: every
 row is in-sample and descriptive. Read families.csv (is the median setting profitable?) before any single row, and
@@ -34,7 +38,6 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from quant.live import algo_models as am  # noqa: E402
 
-TOP_KEYS = ["family", "timeframe", "side", "greek_filter"]
 
 
 def add_pnl(trades: pd.DataFrame, account: float) -> pd.DataFrame:
@@ -48,14 +51,54 @@ def add_pnl(trades: pd.DataFrame, account: float) -> pd.DataFrame:
     return t
 
 
-def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame, res: pd.DataFrame,
-                top: pd.DataFrame, fam: pd.DataFrame, trades: pd.DataFrame, n_top: int = 10) -> None:
-    """One comma-separated file in titled sections, each with its own header row, separated by a blank row."""
+def distinct(res: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
+    """res with a `trade_list` key; many settings produce the very same trades, so ranked lists keep one row each."""
+    if not len(trades):
+        return res.assign(trade_list="")
+    key = trades.groupby("model_id").apply(lambda t: "|".join(t.side + t.entry_t + t.exit_t), include_groups=False)
+    return res.assign(trade_list=res.model_id.map(key).fillna(""))
+
+
+def model_table(df: pd.DataFrame, account: float, target: float) -> pd.DataFrame:
     pct = lambda usd: round(usd / account * 100, 2)  # noqa: E731
+    return pd.DataFrame({
+        "Rank": df["rank"], "Model ID": df.model_id, "Model type": df.family, "Timeframe": df.timeframe,
+        "Side": df.side, "Greek filter": df.greek_filter, "Greek exit": df.greek_exit, "Rules": df.description,
+        "Trades": df.trades, "Wins": df.wins, "Win rate %": (df.win_rate * 100).round(1), "Net PnL $": df.net_usd,
+        "% of hindsight best (3 trades)": (df.net_usd / target * 100).round(1) if target > 0 else np.nan,
+        "Return % of account": df.net_usd.map(pct), "Ending balance $": (account + df.net_usd).round(2),
+        "Max drawdown $": df.max_dd_usd, "Max drawdown % of account": df.max_dd_usd.map(pct),
+        "Profit factor": df.profit_factor.map(lambda v: "no losses" if v == np.inf else v),
+        "First entry": df.first_entry, "Last exit": df.last_exit})
+
+
+def greek_effect(res: pd.DataFrame) -> pd.DataFrame:
+    """Each greek filter / exit against the very same setting without it: how often it raised the PnL, and by how much."""
+    g = res[(res.greek_filter != "none") | (res.greek_exit != "none")]
+    if g.empty:
+        return pd.DataFrame()
+    base = res[(res.greek_filter == "none") & (res.greek_exit == "none")].set_index("base_params").net_usd
+    g = g.assign(base_usd=g.base_params.map(base)).dropna(subset=["base_usd"])
+    g = g.assign(diff=g.net_usd - g.base_usd)
+    out = g.groupby(["greek_filter", "greek_exit"]).agg(
+        settings=("diff", "size"), share_improved=("diff", lambda x: round(float((x > 0).mean()), 3)),
+        median_change_usd=("diff", "median"), best_net_usd=("net_usd", "max")).reset_index()
+    out["greek_filter"] = out.greek_filter.map(lambda x: am.greek_words(x) if x != "none" else "none")
+    return out.sort_values("median_change_usd", ascending=False, ignore_index=True)
+
+
+def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame, res: pd.DataFrame,
+                fam: pd.DataFrame, trades: pd.DataFrame, hind: pd.DataFrame, hind_tr: pd.DataFrame,
+                regimes: pd.DataFrame, n_top: int = 10, n_models: int = 20) -> pd.DataFrame:
+    """One comma-separated file in titled sections, each with its own header row, separated by a blank row.
+    Returns the model rows whose trades are listed."""
+    pct = lambda usd: round(usd / account * 100, 2)  # noqa: E731
+    target = float(hind.loc[hind.k == 3, "net_usd"].iloc[0]) if len(hind) and (hind.k == 3).any() else np.nan
     sections: list[tuple[str, pd.DataFrame]] = []
     summ = [("Day", day), ("Account balance $", f"{account:.0f}"), ("Contracts per trade", costs.contracts),
             ("Instrument", "ES (E-mini S&P 500 March 2027); $50 per point per contract"), ("Costs", costs.label),
             ("Settings tested", len(res)), ("Settings profitable after costs", int((res.net_usd > 0).sum())),
+            ("Hindsight best with 3 trades $ (the target)", f"{target:.2f}"),
             ("Sample", "IN-SAMPLE, ONE DAY: the best rows are the best fit to this day, not a proven edge"),
             ("Fills", "signal at bar close, entry/exit at the next bar open; stop fills at the stop; target fills at the "
                       "band; stop wins if a bar hits both; flat by 16:00")]
@@ -63,38 +106,67 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
         summ.append((f"Benchmark: {b.params}", f"{b.net_usd:.2f} $ ({pct(b.net_usd)}% of account)"))
     sections.append(("SUMMARY", pd.DataFrame(summ, columns=["Item", "Value"])))
 
-    desc = res.set_index("model_id").description
+    if len(hind):
+        h = hind.merge(hind_tr.groupby("k").apply(lambda t: "; ".join(
+            f"{r.side} {r.entry_t} {r.entry:.2f} -> {r.exit_t} {r.exit:.2f} ({r.usd:+.0f} $)" for r in t.itertuples()),
+            include_groups=False).rename("path"), left_on="k", right_index=True, how="left")
+        sections.append(("HINDSIGHT TARGET: the most any trader could have made with at most N trades (perfect "
+                         "foresight on 1-min closes, same costs; not tradable)", pd.DataFrame({
+                             "Max trades": h.k, "Trades used": h.trades, "Points": h.net_pts, "PnL $ after costs": h.net_usd,
+                             "Return % of account": h.net_usd.map(pct), "Path": h.path})))
+
+    d = distinct(res, trades)
+    d = d[d.trades > 0].drop_duplicates("trade_list")
+    top = d.head(n_models)
+    sections.append((f"TOP {n_models} MODELS by PnL (settings with an identical list of trades are shown once)",
+                     model_table(top, account, target)))
+    d["uses_greeks"] = (d.greek_filter != "none") | (d.greek_exit != "none")
+    per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks"]).sort_values("net_usd", ascending=False)
+    sections.append(("BEST MODEL OF EACH TYPE (model type x timeframe x side x with / without greeks)",
+                     model_table(per, account, target)))
+
     if len(trades):
-        # many settings take the very same trade: list each distinct trade once, with how many settings took it
         t = trades.copy()
-        key = ["side", "entry_t", "exit_t", "entry", "exit"]
-        t["settings_with_this_trade"] = t.groupby(key).model_id.transform("size")
-        t = t.sort_values("pnl_usd", ascending=False, kind="stable").drop_duplicates(key).head(n_top)
-        tt = pd.DataFrame({"#": range(1, len(t) + 1), "Model ID": t.model_id, "Model": t.model_id.map(desc),
-                           "Side": t.side, "Entry time": t.entry_t, "Entry price": t.entry.round(2),
-                           "Exit time": t.exit_t, "Exit price": t.exit.round(2), "Exit reason": t.why,
-                           "Points": t.pts.round(2), "PnL $": t.pnl_usd, "PnL % of account": t.pnl_pct,
-                           "Settings with this trade": t.settings_with_this_trade})
-        sections.append((f"TOP {n_top} TRADES (after costs; each distinct trade once)", tt))
+        # a trade found by many settings, or one a minute apart, is the same trade: keep the best of each
+        # side / 15-minute entry window / 15-minute exit window
+        t["_k"] = t.side + pd.to_datetime(t.entry_t).dt.floor("15min").astype(str) + pd.to_datetime(t.exit_t).dt.floor("15min").astype(str)
+        t = t.sort_values("pnl_usd", ascending=False, kind="stable").drop_duplicates("_k").head(n_top)
+        desc = res.set_index("model_id").description
+        sections.append((f"TOP {n_top} TRADES after costs (each trade once: the same trade from other settings, or "
+                         "one entered and exited within the same 15 minutes, is not repeated)", pd.DataFrame({
+                             "#": range(1, len(t) + 1), "Model ID": t.model_id, "Model": t.model_id.map(desc),
+                             "Side": t.side, "Entry time": t.entry_t, "Entry price": t.entry.round(2),
+                             "Exit time": t.exit_t, "Exit price": t.exit.round(2), "Exit reason": t.why,
+                             "Points": t.pts.round(2), "PnL $": t.pnl_usd, "PnL % of account": t.pnl_pct})))
 
-    tm = pd.DataFrame({"Rank (all settings)": top["rank"], "Model ID": top.model_id, "Model type": top.family,
-                       "Timeframe": top.timeframe, "Side": top.side, "Greek filter": top.greek_filter,
-                       "Rules": top.description, "Trades": top.trades, "Wins": top.wins,
-                       "Win rate %": (top.win_rate * 100).round(1), "Net PnL $": top.net_usd,
-                       "Return % of account": top.net_usd.map(pct), "Ending balance $": (account + top.net_usd).round(2),
-                       "Max drawdown $": top.max_dd_usd, "Max drawdown % of account": top.max_dd_usd.map(pct),
-                       "Profit factor": top.profit_factor.map(lambda v: "no losses" if v == np.inf else v), "First entry": top.first_entry, "Last exit": top.last_exit})
-    sections.append(("TOP MODELS (best setting of each model type x timeframe x side x greek filter)", tm))
-
+    listed = pd.concat([top, per]).drop_duplicates("model_id")
     if len(trades):
-        t = trades[trades.model_id.isin(top.model_id)].copy()
-        order = {m: i for i, m in enumerate(top.model_id)}
+        t = trades[trades.model_id.isin(listed.model_id)].copy()
+        order = {m: i for i, m in enumerate(listed.model_id)}
         t = t.sort_values(["model_id", "trade_no"], key=lambda c: c.map(order) if c.name == "model_id" else c)
-        sections.append(("TRADES OF THE TOP MODELS", pd.DataFrame({
+        sections.append(("TRADES OF THE MODELS ABOVE", pd.DataFrame({
             "Model ID": t.model_id, "Trade #": t.trade_no, "Side": t.side, "Entry time": t.entry_t,
             "Entry price": t.entry.round(2), "Exit time": t.exit_t, "Exit price": t.exit.round(2), "Exit reason": t.why,
             "Points": t.pts.round(2), "PnL $": t.pnl_usd, "PnL % of account": t.pnl_pct,
             "Cumulative PnL $": t.cum_pnl_usd, "Account balance $": t.balance_usd})))
+
+    ge = greek_effect(res)
+    if len(ge):
+        sections.append(("GREEK FILTERS AND EXITS: each one added to the best base settings, against the same setting "
+                         "without it", ge.rename(columns={
+                             "greek_filter": "Greek entry filter", "greek_exit": "Greek exit (5-min change turns against)",
+                             "settings": "Settings tested", "share_improved": "Share where PnL improved",
+                             "median_change_usd": "Median PnL change $", "best_net_usd": "Best PnL $"})))
+    if len(regimes):
+        sections.append(("GREEK REGIMES: how ES moved in each greek configuration (minutes with greeks only). Lead / "
+                         "lag rows: a high correlation with the PAST 5 min and ~0 with the NEXT 15 min means the greek "
+                         "mirrors price rather than leads it", regimes.rename(columns={
+                             "config": "Configuration", "regime": "Regime", "minutes": "Minutes",
+                             "stretches": "Separate stretches", "es_pts_per_min": "ES pts per minute",
+                             "es_pts_total": "ES pts total", "share_minutes_es_fell": "Share of minutes ES fell",
+                             "next_15min_es_mean": "ES change next 15 min (mean)", "n_next_15min": "n (next 15 min)",
+                             "corr_with_es_past_5min": "Corr with ES past 5 min",
+                             "corr_with_es_next_15min": "Corr with ES next 15 min"})))
 
     sections.append(("MODEL TYPES (is the typical setting profitable, or only the best one?)", fam.rename(columns={
         "family": "Model type", "timeframe": "Timeframe", "settings": "Settings tested",
@@ -109,7 +181,8 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
             w.writerow([title])
             w.writerow(list(df.columns))
             for row in df.itertuples(index=False):
-                w.writerow(["" if (isinstance(v, float) and not np.isfinite(v) and not np.isinf(v)) else v for v in row])
+                w.writerow(["" if (isinstance(v, float) and np.isnan(v)) else v for v in row])
+    return listed
 
 
 def main(argv=None) -> int:
@@ -127,7 +200,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     if a.demo:
-        bars, greeks = am.synthetic_day(a.day), None
+        bars = am.synthetic_day(a.day)
+        greeks = am.synthetic_greeks(bars, a.day)
     else:
         bars = am.load_bars(a.day, ROOT / a.archive if not Path(a.archive).is_absolute() else Path(a.archive))
         greeks = None
@@ -144,33 +218,36 @@ def main(argv=None) -> int:
         print(f"no 1-minute bars for {a.day} in the archive")
         return 1
     costs = am.Costs(slip_pts=a.slip, commission=a.commission, contracts=a.contracts)
-    print(f"{len(day_bars)} bars on {a.day}; running the sweep ...")
+    print(f"{len(day_bars)} bars on {a.day}; running about {len(am.grid()):,} base settings"
+          + (f", then the greek filters and exits on the best {am.OVERLAY_TOP}" if greeks is not None else "")
+          + " (a few minutes) ...")
     res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs)
     bench = pd.DataFrame(am.benchmarks(bars, a.day, costs))
+    hind, hind_tr = am.hindsight(bars, a.day, costs)
+    regimes = am.greek_regimes(bars, a.day, greeks)
     out = Path(a.out) if a.out else ROOT / "reports" / "algo" / (a.day + ("-DEMO" if a.demo else ""))
     out.mkdir(parents=True, exist_ok=True)
 
     models = pd.concat([bench, res], ignore_index=True)
     models.to_csv(out / "models.csv", index=False)
-    top = res.drop_duplicates(TOP_KEYS).sort_values("net_usd", ascending=False, ignore_index=True)
-    top.to_csv(out / "top_models.csv", index=False)
     fam = am.robustness(res)
     fam.to_csv(out / "families.csv", index=False)
-    keep = set(res.model_id.head(a.trades)) | set(top.model_id)
     if len(trades):
         trades = add_pnl(trades, a.account)
-        trades[trades.model_id.isin(keep)].to_csv(out / "trades.csv", index=False)
     sheet = out / f"algo_{a.day}.csv"
-    write_sheet(sheet, a.day, a.account, costs, bench, res, top, fam, trades)
+    listed = write_sheet(sheet, a.day, a.account, costs, bench, res, fam, trades, hind, hind_tr, regimes)
+    listed.to_csv(out / "top_models.csv", index=False)
+    keep = set(res.model_id.head(a.trades)) | set(listed.model_id)
+    if len(trades):
+        trades[trades.model_id.isin(keep)].to_csv(out / "trades.csv", index=False)
 
     pd.set_option("display.width", 220)
     print("\nIN-SAMPLE, ONE DAY: descriptive only, not a validated edge. Costs:", costs.label)
-    if len(bench):
-        print(bench[["model_id", "params", "net_pts", "net_usd"]].to_string(index=False))
-    print(f"\n{len(res)} settings, {int((res.net_usd > 0).sum())} profitable after costs.\nBy family:")
-    print(fam.to_string(index=False))
-    print("\nBest setting per family / timeframe / side / greek filter (top 15):")
-    print(top.head(15)[["rank", "family", "params", "trades", "win_rate", "net_usd", "max_dd_usd"]].to_string(index=False))
+    if len(hind):
+        print("\nHindsight target (max PnL with at most N trades):")
+        print(hind.to_string(index=False))
+    print(f"\n{len(res)} settings, {int((res.net_usd > 0).sum())} profitable after costs.\nTop 10 (distinct trade lists):")
+    print(listed.head(10)[["rank", "family", "params", "trades", "win_rate", "net_usd", "max_dd_usd"]].to_string(index=False))
     print(f"\nGoogle Sheets file: {sheet}\nalso wrote {out}/models.csv, top_models.csv, families.csv, trades.csv")
     return 0
 

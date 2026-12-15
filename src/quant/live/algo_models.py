@@ -34,6 +34,7 @@ Costs default: 1 tick (0.25 pt) slippage per market fill and $2.50 commission pe
 from __future__ import annotations
 
 import itertools
+import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -46,6 +47,7 @@ TICK = 0.25
 ENTRY_CUTOFF = 15          # minutes before 16:00 with no new entries
 
 GREEK_KEYS = ("gamma", "vanna", "vega", "delta", "charm")
+SD_WARMUP = 10             # minutes after 09:30 before the VWAP SD bands are used
 ROC_MIN = 5                # minutes for a greek's rate of change (d_<greek>)
 MA_SETS = ((9, 21, 50), (5, 13, 34), (8, 21, 55), (3, 8, 21), (5, 10, 20), (9, 20, 200), (13, 34, 89))
 
@@ -161,8 +163,11 @@ def resample(bars: pd.DataFrame, tf: int) -> pd.DataFrame:
     return out
 
 
-def session_vwap(b: pd.DataFrame, day: str) -> tuple[pd.Series, pd.Series]:
-    """VWAP from 09:30 of `day` and its volume-weighted standard deviation, on the bars given (typical price)."""
+def session_vwap(b: pd.DataFrame, day: str, warmup: int = None) -> tuple[pd.Series, pd.Series]:
+    """VWAP from 09:30 of `day` and its volume-weighted standard deviation, on the bars given (typical price).
+    The SD is left empty for the first `warmup` minutes (SD_WARMUP): right after the open it is close to zero, so
+    the bands sit on top of price and a "3 SD" target fills within a tick (the 09:33 artifacts of the first run)."""
+    warmup = SD_WARMUP if warmup is None else warmup
     t0 = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=9, minutes=30)
     m = b.index > t0
     x = b[m]
@@ -172,6 +177,7 @@ def session_vwap(b: pd.DataFrame, day: str) -> tuple[pd.Series, pd.Series]:
     vw = (tp * x.volume).cumsum() / v
     var = (tp * tp * x.volume).cumsum() / v - vw * vw
     sd = np.sqrt(var.clip(lower=0))
+    sd = sd.where(x.index > t0 + pd.Timedelta(minutes=warmup))
     return vw.reindex(b.index), sd.reindex(b.index)
 
 
@@ -619,8 +625,20 @@ def overlay(models: list[Model], greeks_cols: set) -> list[Model]:
     return out
 
 
+def spec_of(m: Model) -> str:
+    """The model's settings as JSON (models.csv column `spec`), so a setting can be re-run on another day."""
+    d = {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(m).items() if k != "extra"}
+    return json.dumps(d, sort_keys=True)
+
+
+def from_spec(spec: str) -> Model:
+    d = json.loads(spec)
+    d["lens"] = tuple(d["lens"])
+    return Model(**d)
+
+
 def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, models: list[Model] | None = None,
-          costs: Costs = Costs()) -> tuple[pd.DataFrame, pd.DataFrame]:
+          costs: Costs = Costs(), ids: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run every model on `day`. Returns (results: one row per model, ranked by net $; trades: one row per trade)."""
     has_g = greeks is not None and len(greeks)
     default = models is None
@@ -630,12 +648,12 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
     sigs: dict = {}
 
     def one(j, m):
+        mid = ids[j] if ids is not None and j < len(ids) else f"M{j + 1:05d}"
         key = (m.tf, m.ma, m.lens)
         if key not in cache:
             cache[key] = indicators(bars1, day, m.tf, m.ma, m.lens, greeks if has_g else None)
         b = cache[key]
         tr = run(b, m, costs)
-        mid = f"M{j + 1:05d}"
         rows.append(dict(model_id=mid, family=m.family, timeframe=f"{m.tf}m", ma_type=m.ma, ma_lengths="/".join(map(str, m.lens)),
                          side=m.side, exit_rule=m.exit, take_profit=f"{m.tp_sd:g}sd" if m.tp_sd is not None else "",
                          stop=m.stop, reentry=m.reentry if m.family in ("stack_vwap", "regime_cross") else "",
@@ -643,6 +661,7 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
                          entry_band=f"{m.k:g}sd" if m.family == "band_break" else (f"{m.k:g}min" if m.family == "orb_vwap" else ""),
                          greek_filter=m.greek, greek_exit=m.gexit, params=m.params(), description=describe(m),
                          base_params=Model(**{**asdict(m), "greek": "none", "gexit": "none", "extra": {}}).params(),
+                         spec=spec_of(m),
                          **summarize(tr)))
         for x in tr:
             all_trades.append(dict(model_id=mid, **x))

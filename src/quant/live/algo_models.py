@@ -20,6 +20,16 @@ greek filter):
                   high or middle; take profit at a band or hold to the close.
   Long-and-short runs mirror every rule (above for below, + for - bands).
 
+Charm sizing and exits (charm = the dealers' delta decay; its rate of change was the one greek change with
+information beyond price on 12-14/12-15). cz<w> = charm's change over w minutes divided by the spread of that change
+over the past hour (a z-score, past data only), signed per trade: "with" = moving the trade's way (falling for a
+short), as in the greek filters.
+  csize "z15:1"      trade CHARM_MULT (2) contracts when charm's 15-min z is with the trade by >= 1 at the signal
+                     ("z15:1:3" = 3 contracts); otherwise the normal size
+  cexit "z15:1"      exit at the next open when charm's 15-min z turns against the open trade by >= 1
+        "z15:1:win"  the same, but only while the trade is in profit (take the gain)
+        "z15:1:be"   instead of exiting, move the stop to the entry price (breakeven)
+
 Greek filters: none, gamma_neg (net dealer gamma below zero), cell_amplify (the gamma x vanna grid says both hedges
 push with the move). The recorder starts when the live map starts, so a filter blocks every bar without greeks.
 
@@ -49,6 +59,10 @@ ENTRY_CUTOFF = 15          # minutes before 16:00 with no new entries
 GREEK_KEYS = ("gamma", "vanna", "vega", "delta", "charm")
 SD_WARMUP = 10             # minutes after 09:30 before the VWAP SD bands are used
 ROC_MIN = 5                # minutes for a greek's rate of change (d_<greek>)
+CHARM_WINDOWS = (1, 5, 15) # minutes of charm change for the charm z-scores cz1 / cz5 / cz15
+CHARM_Z_WINDOW = 60        # minutes of past changes a charm z-score is measured against
+CHARM_MIN_OBS = 20
+CHARM_MULT = 2             # contracts when charm sizing says "size up" (csize without a third number)
 MA_SETS = ((9, 21, 50), (5, 13, 34), (8, 21, 55), (3, 8, 21), (5, 10, 20), (9, 20, 200), (13, 34, 89))
 
 
@@ -86,6 +100,8 @@ class Model:
     htf: str = "none"               # higher-timeframe candle filter: none, or e.g. "4h&1h" (last CLOSED candles) or
                                     # "live:4h&1h" (the candles still forming, price vs their open); see htf_dirs
     htf_exit: bool = False          # also exit when every listed higher-timeframe candle turns against the trade
+    csize: str = "none"             # charm sizing: none, or "z<w>:<thr>[:<mult>]" (see the module text)
+    cexit: str = "none"             # charm exit: none, or "z<w>:<thr>[:win|:be]" (see the module text)
     short_vwap: bool = True         # swing: shorts only below VWAP
     long_vwap: bool = False         # swing: longs only above VWAP
     extra: dict = field(default_factory=dict)
@@ -114,6 +130,10 @@ class Model:
             p.append(f"dyn_exit={self.dexit}")
         if self.gexit != "none":
             p.append(f"greek_exit={self.gexit}")
+        if self.csize != "none":
+            p.append(f"charm_size={self.csize}")
+        if self.cexit != "none":
+            p.append(f"charm_exit={self.cexit}")
         return " ".join(p)
 
 
@@ -280,7 +300,48 @@ def indicators(bars1: pd.DataFrame, day: str, tf: int, ma: str, lens: tuple, gre
         for c in GREEK_KEYS:                 # change over the last ROC_MIN minutes, known at the bar's end
             if c in b:
                 b[f"d_{c}"] = pd.to_numeric(b[c], errors="coerce").diff(max(1, ROC_MIN // tf))
+        for c, v in charm_z(greeks).items():
+            b[c] = v.reindex(v.index.union(b.index)).ffill(limit=5).reindex(b.index)
     return b
+
+
+def charm_z(greeks: pd.DataFrame | None) -> dict:
+    """{"cz1": Series, "cz5": ..., "cz15": ...}: charm's change over w minutes divided by the spread (std) of that
+    change over the previous CHARM_Z_WINDOW minutes, on a 1-minute grid (minute END). Past data only. Empty when
+    charm is not recorded."""
+    if greeks is None or not len(greeks) or "charm" not in greeks:
+        return {}
+    x = pd.to_numeric(greeks["charm"], errors="coerce").sort_index()
+    x = x[~x.index.duplicated(keep="last")]
+    if not x.notna().any():
+        return {}
+    grid_ = pd.date_range(x.index.min(), x.index.max(), freq="1min")
+    x = x.reindex(x.index.union(grid_)).ffill(limit=5).reindex(grid_)
+    out = {}
+    for w in CHARM_WINDOWS:
+        dx = x.diff(w)
+        sd = dx.rolling(CHARM_Z_WINDOW, min_periods=CHARM_MIN_OBS).std().shift(1)
+        out[f"cz{w}"] = dx / sd.where(sd > 0)
+    return out
+
+
+def charm_spec(spec: str) -> tuple[str, float, str]:
+    """"z15:1:win" -> ("cz15", 1.0, "win")."""
+    parts = spec.split(":")
+    return "c" + parts[0], float(parts[1]), (parts[2] if len(parts) > 2 else "")
+
+
+def charm_words(m: "Model") -> list[str]:
+    out = []
+    if m.csize != "none":
+        col, thr, mult = charm_spec(m.csize)
+        out.append(f"trade {int(float(mult)) if mult else CHARM_MULT} contracts when charm's {col[2:]}-min change is "
+                   f"with the trade by >= {thr:g} sd at the signal")
+    if m.cexit != "none":
+        col, thr, how = charm_spec(m.cexit)
+        what = {"": "exit", "win": "exit if in profit", "be": "move the stop to breakeven"}[how]
+        out.append(f"{what} when charm's {col[2:]}-min change turns against the trade by >= {thr:g} sd")
+    return out
 
 
 
@@ -478,13 +539,20 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
     best_px = best_close = peak = np.nan
     band = 0
     atr_v = b["atr"].to_numpy(float) if "atr" in b else np.full(len(b), np.nan)
+    size, pend_size = 1, 1
+    cs_col, cs_thr, cs_mult = charm_spec(m.csize) if m.csize != "none" else (None, np.nan, "")
+    cs_mult = int(float(cs_mult)) if cs_mult else CHARM_MULT
+    cs_v = b[cs_col].to_numpy(float) if cs_col in b else None
+    cx_col, cx_thr, cx_how = charm_spec(m.cexit) if m.cexit != "none" else (None, np.nan, "")
+    cx_v = b[cx_col].to_numpy(float) if cx_col in b else None
 
     def close_trade(i, px, why, slip=True):
         nonlocal pos
         px_eff = px - pos * (costs.slip_pts if slip else 0.0)     # a short buys back higher, a long sells lower
         pts = pos * (px_eff - entry_px)
         trades.append(dict(side="short" if pos < 0 else "long", entry_t=entry_t, entry=entry_px, exit_t=t[i],
-                           exit=px_eff, why=why, pts=pts, usd=(pts * POINT - 2 * costs.commission) * costs.contracts))
+                           exit=px_eff, why=why, pts=pts, size=size,
+                           usd=(pts * POINT - 2 * costs.commission) * costs.contracts * size))
         pos = 0
 
     for i in range(n):
@@ -493,6 +561,7 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
         pend_exit = False
         if pend_entry and not pos:
             pos = pend_entry
+            size = pend_size
             entry_px = o[i] + pos * costs.slip_pts                   # a short sells lower, a long buys higher
             entry_t = t[i]
             stop = stop_level(m, b, i, entry_px, pos)
@@ -529,6 +598,15 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
                     peak = max(peak, open_pts)
                     if np.isfinite(atr_v[i]) and peak >= atr_v[i] and open_pts <= (1 - gb) * peak:
                         pend_exit = True
+            if cx_v is not None and np.isfinite(cx_v[i]) and pos * cx_v[i] <= -cx_thr:   # charm turned against
+                d = pos
+                if cx_how == "be":
+                    be = entry_px
+                    stop = be if not np.isfinite(stop) else (min(stop, be) if d < 0 else max(stop, be))
+                elif cx_how == "":
+                    pend_exit = True
+                elif d * (cl[i] - entry_px) > 0:       # "win": only while the trade is in profit
+                    pend_exit = True
         if last or t[i] >= cutoff:
             continue
         for d in dirs:
@@ -536,6 +614,7 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
                 if pos:
                     pend_exit = True
                 pend_entry = d
+                pend_size = cs_mult if (cs_v is not None and np.isfinite(cs_v[i]) and d * cs_v[i] >= cs_thr) else 1
                 break
     return trades
 
@@ -581,6 +660,7 @@ def describe(m: Model) -> str:
         out.append(f"enter only when {greek_words(m.greek)}")
     if m.gexit != "none":
         out.append(f"also exit when net {m.gexit} turns against the trade over 5 min (possible reversal)")
+    out += charm_words(m)
     if m.htf != "none":
         out.append(htf_words(m.htf, m.htf_exit))
     if m.dexit != "none":
@@ -613,6 +693,8 @@ GREEK_FILTERS = tuple(f"{g}:{c}" for g in GREEK_KEYS for c in ("neg", "pos", "wi
     "cell:amplify")
 GREEK_EXITS = ("none", "gamma", "vega", "delta", "vanna")
 OVERLAY_TOP = 150          # base settings (distinct trade lists) that get the greek filters and exits
+CHARM_SIZES = ("none", "z1:1", "z5:1", "z15:1", "z15:1.5")
+CHARM_EXITS = ("none", "z5:1", "z15:1", "z15:1.5", "z15:1:win", "z15:1:be")
 
 
 def grid(greek_filters=("none",)) -> list[Model]:
@@ -789,6 +871,16 @@ def overlay(models: list[Model], greeks_cols: set) -> list[Model]:
     return out
 
 
+def charm_overlay(models: list[Model]) -> list[Model]:
+    """Each charm sizing and charm exit setting (and each pair) on each given setting."""
+    out = []
+    for m in models:
+        for cs, cx in itertools.product(CHARM_SIZES, CHARM_EXITS):
+            if (cs, cx) != ("none", "none"):
+                out.append(Model(**{**asdict(m), "csize": cs, "cexit": cx, "extra": {}}))
+    return out
+
+
 HTF_FILTERS = ("1h", "2h", "4h", "2h&1h", "4h&1h", "4h&2h", "4h&2h&1h")
 HTF_FILTERS = HTF_FILTERS + tuple(f"live:{x}" for x in HTF_FILTERS)
 
@@ -812,12 +904,17 @@ def spec_of(m: Model) -> str:
 def from_spec(spec: str) -> Model:
     d = json.loads(spec)
     d["lens"] = tuple(d["lens"])
-    return Model(**d)
+    known = set(Model.__dataclass_fields__)
+    return Model(**{k: v for k, v in d.items() if k in known})
 
 
 def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, models: list[Model] | None = None,
-          costs: Costs = Costs(), ids: list[str] | None = None, htf: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Run every model on `day`. Returns (results: one row per model, ranked by net $; trades: one row per trade)."""
+          costs: Costs = Costs(), ids: list[str] | None = None, htf: bool = False, greek_filters: bool = True,
+          charm: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run every model on `day`. Returns (results: one row per model, ranked by net $; trades: one row per trade).
+    With the default grid, stage 2 layers on the best base settings: the greek entry filters and greek exits
+    (greek_filters=False leaves them out), the charm sizing and charm exits (charm=False leaves them out) and, with
+    htf=True, the higher-timeframe candle filters."""
     has_g = greeks is not None and len(greeks)
     default = models is None
     models = grid() if default else models
@@ -837,11 +934,12 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
                          stop=m.stop, reentry=m.reentry if m.family in ("stack_vwap", "regime_cross") else "",
                          level=m.level if m.family == "pullback" else "",
                          entry_band=f"{m.k:g}sd" if m.family == "band_break" else (f"{m.k:g}min" if m.family == "orb_vwap" else ""),
-                         greek_filter=m.greek, greek_exit=m.gexit,
+                         greek_filter=m.greek, greek_exit=m.gexit, charm_size=m.csize, charm_exit=m.cexit,
                          htf_filter=m.htf + (" +flip exit" if m.htf_exit else "") if m.htf != "none" else "none",
                          params=m.params(), description=describe(m),
                          base_params=Model(**{**asdict(m), "greek": "none", "gexit": "none", "htf": "none",
-                                              "htf_exit": False, "extra": {}}).params(),
+                                              "htf_exit": False, "csize": "none", "cexit": "none",
+                                              "extra": {}}).params(),
                          spec=spec_of(m),
                          **summarize(tr)))
         for x in tr:
@@ -865,7 +963,10 @@ def sweep(bars1: pd.DataFrame, day: str, greeks: pd.DataFrame | None = None, mod
         extra = htf_overlay(base) if htf else []      # 1h/2h/4h candle filters: off by default (ari, 2026-12-15)
         if has_g:
             cols = {c for c in greeks.columns if greeks[c].notna().any()}
-            extra = overlay(base, cols) + extra
+            if greek_filters:
+                extra = overlay(base, cols) + extra
+            if charm and charm_z(greeks):
+                extra = extra + charm_overlay(base)
         for j, m in enumerate(extra, start=len(models)):
             one(j, m)
     res = pd.DataFrame(rows)

@@ -5,7 +5,10 @@ write what each setting would have made after costs. quant.live.algo_models has 
     python scripts/algo_sweep.py --day 2026-12-14 --archive data/yahoo          # no greek filters
     python scripts/algo_sweep.py --day 2026-12-15 --archive data/yahoo --root data/schwab/gex_cloud/rec \
         --replay reports/algo/2026-12-14/top_models.csv     # OUT-OF-SAMPLE: re-run the 12-14 winners, unchanged
+    python scripts/algo_sweep.py --day 2026-12-15 --archive data/schwab --root data/schwab/gex_cloud/rec --no-greek-filters
+                                       # charm sizing / exits only, no greek entry filters or greek exits
     python scripts/algo_sweep.py --demo                                          # SYNTHETIC bars, to see the output
+    (scripts/algo_compare.py runs both versions over several days and compares them)
 
 Writes to reports/algo/<day>/ (or --out):
   algo_<day>.csv   ONE comma-separated file for Google Sheets (File > Import), in sections:
@@ -69,7 +72,8 @@ def distinct(res: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
     """res with a `trade_list` key; many settings produce the very same trades, so ranked lists keep one row each."""
     if not len(trades):
         return res.assign(trade_list="")
-    key = trades.groupby("model_id").apply(lambda t: "|".join(t.side + t.entry_t + t.exit_t), include_groups=False)
+    sz = trades["size"].astype(str) if "size" in trades else ""
+    key = trades.assign(_k=trades.side + trades.entry_t + trades.exit_t + sz).groupby("model_id")._k.agg("|".join)
     return res.assign(trade_list=res.model_id.map(key).fillna(""))
 
 
@@ -77,7 +81,8 @@ def model_table(df: pd.DataFrame, account: float, target: float) -> pd.DataFrame
     pct = lambda usd: round(usd / account * 100, 2)  # noqa: E731
     return pd.DataFrame({
         "Rank": df["rank"], "Model ID": df.model_id, "Model type": df.family, "Timeframe": df.timeframe,
-        "Side": df.side, "Greek filter": df.greek_filter, "Greek exit": df.greek_exit, "Rules": df.description,
+        "Side": df.side, "Greek filter": df.greek_filter, "Greek exit": df.greek_exit,
+        **({"Charm size": df.charm_size, "Charm exit": df.charm_exit} if "charm_size" in df else {}), "Rules": df.description,
         "Trades": df.trades, "Wins": df.wins, "Win rate %": (df.win_rate * 100).round(1), "Net PnL $": df.net_usd,
         "% of hindsight best (3 trades)": (df.net_usd / target * 100).round(1) if target > 0 else np.nan,
         "Return % of account": df.net_usd.map(pct), "Ending balance $": (account + df.net_usd).round(2),
@@ -87,15 +92,48 @@ def model_table(df: pd.DataFrame, account: float, target: float) -> pd.DataFrame
         **({"PnL $ on the day it was picked": df.picked_day_net_usd} if "picked_day_net_usd" in df else {})})
 
 
+def no_charm(res: pd.DataFrame):
+    """True on rows without charm sizing / exit (all rows for results written before charm existed)."""
+    if "charm_size" not in res:
+        return pd.Series(True, index=res.index)
+    return (res.charm_size == "none") & (res.charm_exit == "none")
+
+
+def uses_greeks(d: pd.DataFrame) -> pd.Series:
+    return (d.greek_filter != "none") | (d.greek_exit != "none") | ~no_charm(d)
+
+
+def charm_effect(res: pd.DataFrame) -> pd.DataFrame:
+    """Each charm sizing / exit setting against the very same setting without it."""
+    if "charm_size" not in res:
+        return pd.DataFrame()
+    plain = (res.greek_filter == "none") & (res.greek_exit == "none") & (res.htf_filter == "none" if "htf_filter" in res else True)
+    g = res[plain & ~no_charm(res)]
+    if g.empty:
+        return pd.DataFrame()
+    base = res[plain & no_charm(res)].drop_duplicates("base_params").set_index("base_params")
+    g = g.assign(base_usd=g.base_params.map(base.net_usd), base_dd=g.base_params.map(base.max_dd_usd)).dropna(subset=["base_usd"])
+    g = g.assign(diff=g.net_usd - g.base_usd, dd=g.max_dd_usd - g.base_dd)
+    out = g.groupby(["charm_size", "charm_exit"]).agg(
+        settings=("diff", "size"), share_improved=("diff", lambda x: round(float((x > 0).mean()), 3)),
+        median_change_usd=("diff", "median"), median_dd_change_usd=("dd", "median"),
+        best_net_usd=("net_usd", "max")).reset_index()
+    out["median_change_usd"] = out.median_change_usd.round(2) + 0.0
+    out["median_dd_change_usd"] = out.median_dd_change_usd.round(2) + 0.0
+    out["rule"] = [" and ".join(am.charm_words(am.Model("x", csize=a, cexit=b))) for a, b in zip(out.charm_size, out.charm_exit)]
+    return out.sort_values("median_change_usd", ascending=False, ignore_index=True)
+
+
 def greek_effect(res: pd.DataFrame) -> pd.DataFrame:
     """Each greek filter / exit against the very same setting without it: how often it raised the PnL, and by how much."""
-    g = res[(res.greek_filter != "none") | (res.greek_exit != "none")]
+    g = res[((res.greek_filter != "none") | (res.greek_exit != "none")) & no_charm(res)]
     if g.empty:
         return pd.DataFrame()
     if "htf_filter" in res:
         g = g[g.htf_filter == "none"]
-    base = res[(res.greek_filter == "none") & (res.greek_exit == "none")
-               & (res.htf_filter == "none" if "htf_filter" in res else True)].set_index("base_params").net_usd
+    base = res[(res.greek_filter == "none") & (res.greek_exit == "none") & no_charm(res)
+               & (res.htf_filter == "none" if "htf_filter" in res else True)]
+    base = base.drop_duplicates("base_params").set_index("base_params").net_usd
     g = g.assign(base_usd=g.base_params.map(base)).dropna(subset=["base_usd"])
     g = g.assign(diff=g.net_usd - g.base_usd)
     out = g.groupby(["greek_filter", "greek_exit"]).agg(
@@ -112,10 +150,10 @@ def htf_effect(res: pd.DataFrame) -> pd.DataFrame:
     """Each higher-timeframe candle filter against the very same setting without it."""
     if "htf_filter" not in res:
         return pd.DataFrame()
-    g = res[(res.htf_filter != "none") & (res.greek_filter == "none") & (res.greek_exit == "none")]
+    g = res[(res.htf_filter != "none") & (res.greek_filter == "none") & (res.greek_exit == "none") & no_charm(res)]
     if g.empty:
         return pd.DataFrame()
-    base = res[(res.htf_filter == "none") & (res.greek_filter == "none") & (res.greek_exit == "none")]
+    base = res[(res.htf_filter == "none") & (res.greek_filter == "none") & (res.greek_exit == "none") & no_charm(res)]
     base = base.drop_duplicates("base_params").set_index("base_params")
     g = g.assign(base_usd=g.base_params.map(base.net_usd), base_dd=g.base_params.map(base.max_dd_usd),
                  base_trades=g.base_params.map(base.trades)).dropna(subset=["base_usd"])
@@ -138,7 +176,7 @@ N_MATRIX = 12              # models in the A-then-B handover matrix
 def candidates(res: pd.DataFrame, trades: pd.DataFrame, n: int = N_CANDIDATES) -> pd.DataFrame:
     d = distinct(res, trades)
     d = d[d.trades > 0].drop_duplicates("trade_list")
-    d["uses_greeks"] = (d.greek_filter != "none") | (d.greek_exit != "none")
+    d["uses_greeks"] = uses_greeks(d)
     d["uses_htf"] = d.htf_filter != "none" if "htf_filter" in d else False
     per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks", "uses_htf"])
     return pd.concat([d.head(n), per]).drop_duplicates("model_id").sort_values("net_usd", ascending=False)
@@ -301,7 +339,7 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
     top = d.head(n_models)
     sections.append((f"TOP {n_models} MODELS by PnL (settings with an identical list of trades are shown once)",
                      model_table(top, account, target)))
-    d["uses_greeks"] = (d.greek_filter != "none") | (d.greek_exit != "none")
+    d["uses_greeks"] = uses_greeks(d)
     d["uses_htf"] = d.htf_filter != "none" if "htf_filter" in d else False
     per = d.drop_duplicates(["family", "timeframe", "side", "uses_greeks", "uses_htf"]).sort_values("net_usd", ascending=False)
     sections.append(("BEST MODEL OF EACH TYPE (model type x timeframe x side x with / without greeks x with / without "
@@ -340,6 +378,15 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
                              "greek_filter": "Greek entry filter", "greek_exit": "Greek exit (5-min change turns against)",
                              "settings": "Settings tested", "share_improved": "Share where PnL improved",
                              "median_change_usd": "Median PnL change $", "best_net_usd": "Best PnL $"})))
+    ce = charm_effect(res)
+    if len(ce):
+        sections.append(("CHARM SIZING AND EXITS: each one added to the best base settings, against the same setting "
+                         "without it (charm z = its change over 1/5/15 min against its spread over the past hour; "
+                         "drawdown change > 0 = smaller drawdown)", ce.rename(columns={
+                             "charm_size": "Charm size", "charm_exit": "Charm exit", "rule": "Rule",
+                             "settings": "Settings tested", "share_improved": "Share where PnL improved",
+                             "median_change_usd": "Median PnL change $", "median_dd_change_usd": "Median drawdown change $",
+                             "best_net_usd": "Best PnL $"})))
     he = htf_effect(res)
     if len(he):
         sections.append(("HIGHER-TIMEFRAME CANDLE FILTERS (1h / 2h / 4h): each one added to the best base settings, "
@@ -393,6 +440,9 @@ def main(argv=None) -> int:
     ap.add_argument("--trades", type=int, default=50, help="write the trades of this many top settings")
     ap.add_argument("--demo", action="store_true", help="synthetic bars, no files needed")
     ap.add_argument("--htf", action="store_true", help="also test the 1h/2h/4h candle filters on the best settings (off by default)")
+    ap.add_argument("--no-greek-filters", action="store_true", help="leave out the greek entry filters and greek "
+                    "exits (the charm sizing / exits still run unless --no-charm); writes to <day>-nogreekfilters/")
+    ap.add_argument("--no-charm", action="store_true", help="leave out the charm sizing and charm exits")
     ap.add_argument("--replay", default=None, help="a models.csv / top_models.csv from an earlier run: re-run exactly "
                     "those settings on --day (no new search), keeping their model IDs")
     a = ap.parse_args(argv)
@@ -425,7 +475,8 @@ def main(argv=None) -> int:
         return 1
     costs = am.Costs(slip_pts=a.slip, commission=a.commission, contracts=a.contracts)
     print(f"{len(day_bars)} bars on {a.day}; running about {len(am.grid()):,} base settings"
-          + (f", then the greek filters and exits on the best {am.OVERLAY_TOP}" if greeks is not None else "")
+          + (f", then the greek filters and exits on the best {am.OVERLAY_TOP}" if greeks is not None and not a.no_greek_filters else "")
+          + (f", then charm sizing and exits on the best {am.OVERLAY_TOP}" if greeks is not None and not a.no_charm else "")
           + (f", then the 1h/2h/4h candle filters on the best {am.OVERLAY_TOP}" if a.htf else "")
           + " (a few minutes) ...")
     if a.replay:
@@ -441,11 +492,13 @@ def main(argv=None) -> int:
         prev = src.set_index("model_id").net_usd
         res["picked_day_net_usd"] = res.model_id.map(prev)
     else:
-        res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs, htf=a.htf)
+        res, trades = am.sweep(bars, a.day, greeks=greeks, costs=costs, htf=a.htf,
+                               greek_filters=not a.no_greek_filters, charm=not a.no_charm)
     bench = pd.DataFrame(am.benchmarks(bars, a.day, costs))
     hind, hind_tr = am.hindsight(bars, a.day, costs)
     regimes = am.greek_regimes(bars, a.day, greeks)
-    out = Path(a.out) if a.out else ROOT / "reports" / "algo" / (a.day + ("-DEMO" if a.demo else "") + ("-replay" if a.replay else ""))
+    out = Path(a.out) if a.out else ROOT / "reports" / "algo" / (a.day + ("-DEMO" if a.demo else "") + ("-replay" if a.replay else "")
+                                                         + ("-nogreekfilters" if a.no_greek_filters and not a.replay else ""))
     out.mkdir(parents=True, exist_ok=True)
 
     models = pd.concat([bench, res], ignore_index=True)

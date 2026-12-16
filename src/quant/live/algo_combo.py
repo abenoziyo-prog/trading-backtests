@@ -63,6 +63,8 @@ def model_paths(bars1: pd.DataFrame, day: str, trades: pd.DataFrame, timeframes:
         pos, inc, fills = np.zeros(SESSION_MIN), np.zeros(SESSION_MIN), np.zeros(SESSION_MIN + 1)
         for r in tr.itertuples():
             d = -1 if r.side == "short" else 1
+            sz = float(getattr(r, "size", 1) or 1)
+            sz = 1.0 if not np.isfinite(sz) else sz                       # charm sizing: 2 contracts, etc.
             te = pd.Timestamp(r.entry_t, tz=NY) - pd.Timedelta(minutes=tf)
             tx = pd.Timestamp(r.exit_t, tz=NY) - pd.Timedelta(minutes=tf if r.why == "signal" else 0)
             a, z = max(0, _minute(te, t0)), min(SESSION_MIN, _minute(tx, t0))
@@ -70,12 +72,12 @@ def model_paths(bars1: pd.DataFrame, day: str, trades: pd.DataFrame, timeframes:
                 z = min(SESSION_MIN, a + 1)
             e_raw = r.entry - d * costs.slip_pts                          # undo the model's slippage
             x_raw = r.exit + d * costs.slip_pts if r.why != "target" else r.exit
-            pos[a:z] = d
+            pos[a:z] = d * sz
             seg = q[a:z + 1].copy()
             seg[0], seg[-1] = e_raw, x_raw
-            inc[a:z] = d * np.diff(seg)
-            fills[a] += 1
-            fills[z] += 1
+            inc[a:z] = d * sz * np.diff(seg)
+            fills[a] += sz
+            fills[z] += sz
         out[mid] = Path(pos, inc, fills)
     return out
 

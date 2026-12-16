@@ -694,7 +694,9 @@ GREEK_FILTERS = tuple(f"{g}:{c}" for g in GREEK_KEYS for c in ("neg", "pos", "wi
 GREEK_EXITS = ("none", "gamma", "vega", "delta", "vanna")
 OVERLAY_TOP = 150          # base settings (distinct trade lists) that get the greek filters and exits
 CHARM_SIZES = ("none", "z1:1", "z5:1", "z15:1", "z15:1.5")
-CHARM_EXITS = ("none", "z5:1", "z15:1", "z15:1.5", "z15:1:win", "z15:1:be")
+CHARM_EXITS = ("none", "z15:1:be", "z15:1.5:be")    # charm exits (exit / exit-if-in-profit) cut the 12-14/12-15
+                                                     # trend shorts (median -$4.5k to -$7.7k): only the breakeven stop
+                                                     # stays in the sweep; the engine still accepts the others
 
 
 def grid(greek_filters=("none",)) -> list[Model]:

@@ -80,6 +80,12 @@ def main() -> None:
     ap.add_argument("--symbols", nargs="+", default=["/NQ", "QQQ", "/ES", "SPY", "$VIX", "$VIX3M", "$VIX9D", "$VVIX"])
     ap.add_argument("--days", type=int, default=60, help="look-back on the first run (Schwab keeps ~6 weeks)")
     a = ap.parse_args()
+    try:   # local runs: the repository's .env, as bots/gex_live.py reads it (values already set win)
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+    os.environ.setdefault("SCHWAB_TOKEN_PATH", str(ROOT / "state" / "nqbot" / "schwab_token.json"))
     missing = [k for k in ("SCHWAB_API_KEY", "SCHWAB_APP_SECRET", "SCHWAB_TOKEN_PATH") if not os.environ.get(k)]
     if missing:
         sys.exit(f"missing environment variables: {', '.join(missing)} (see deploy/nq_paper_bot.env.example)")

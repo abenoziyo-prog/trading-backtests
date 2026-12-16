@@ -114,7 +114,7 @@ import gex_snapshot as snap  # noqa: E402
 from quant.live.greek_matrix import LOOKBACK_MIN  # noqa: E402
 from quant.live.gex import atm_iv, cash_open, check_basis, contracts, futures_levels, spot_of, strike_table, term_greeks, zero_dte  # noqa: E402
 from quant.live.gex_map import Session, page_name, write, write_frame  # noqa: E402
-from quant.live.recorder import BAND, FLUSH_S, Recorder, underlying_quote  # noqa: E402
+from quant.live.recorder import BACKFILL_DAYS, BAND, FLUSH_S, Recorder, underlying_quote  # noqa: E402
 from quant.live.schwab_feed import LivePrice, ReadOnlyClient, history_bars, make_client, run_price_stream  # noqa: E402
 
 NY = snap.NY
@@ -149,12 +149,32 @@ GREEKS_CHUNK = 7
 GREEKS_SAVE_EVERY = 300.0   # seconds between saved multi-expiry snapshots (<SYMBOL>_TERM/live/<date>/)
 
 
+BAR_SINK = None   # set to Recorder.bars when recording: every /ES or /NQ candle list the map receives is saved
+
+
+def backfill_bars(client: ReadOnlyClient, rec: Recorder, future: str, days: int) -> int:
+    """Record the last `days` days of the future's 1-minute candles (one price-history request, read-only), so the
+    recorded bars cover the overnight session and earlier days too. Returns the number of candles."""
+    now = datetime.now(timezone.utc)
+    r = client.get_price_history_every_minute(future, start_datetime=now - timedelta(days=days), end_datetime=now,
+                                              need_extended_hours_data=True)
+    r.raise_for_status()
+    candles = r.json().get("candles", [])
+    rec.bars(future, now, candles)
+    return len(candles)
+
+
 def last_price(client: ReadOnlyClient, future: str, now: datetime) -> tuple[float, datetime] | None:
     """The newest 1-minute candle of the future, including the minute still forming (its close is the last trade)."""
     r = client.get_price_history_every_minute(future, start_datetime=now - timedelta(minutes=20), end_datetime=now,
                                               need_extended_hours_data=True)
     r.raise_for_status()
     candles = r.json().get("candles", [])
+    if BAR_SINK is not None and future.startswith("/"):   # the recorder keeps the candles (stream fut_bars)
+        try:
+            BAR_SINK(future, datetime.now(timezone.utc), candles)
+        except Exception:
+            pass
     if not candles:
         return None
     c = max(candles, key=lambda x: x["datetime"])
@@ -1008,6 +1028,14 @@ def main() -> None:
     a.rec = None if a.no_record else Recorder(snap.OUT / "rec", a.record_flush, a.record_band / 100.0)
     if a.rec is not None:
         print(f"Recording every snapshot under {snap.OUT / 'rec'} (scripts/load_live_data.py reads it; --no-record turns it off)", flush=True)
+        global BAR_SINK
+        BAR_SINK = a.rec.bars
+        for fut, _ in jobs:
+            try:
+                n = backfill_bars(client, a.rec, fut, BACKFILL_DAYS)
+                print(f"Recorded {n:,} {fut} 1-minute bars of the last {BACKFILL_DAYS} days (stream fut_bars)", flush=True)
+            except Exception as exc:   # the map runs without it
+                print(f"{fut} bar backfill failed: {repr(exc)[:200]}", flush=True)
     halt = threading.Event()
     page = snap.OUT / "live" / setting(jobs[0][0], "frame")   # with BOTH: live_map.html, which shows ES and NQ
     if len(jobs) > 1:

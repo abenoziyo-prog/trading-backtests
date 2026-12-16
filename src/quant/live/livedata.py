@@ -97,13 +97,51 @@ def strike_greeks(k: pd.DataFrame) -> pd.DataFrame:
     return k.assign(**out)
 
 
-def es_1min(future: str = "ES", root: Path = ARCHIVE) -> pd.DataFrame:
-    """The 1-minute archive of the future, indexed by the bar's END in UTC (a bar's close is known only then), with
-    the bar start kept as `bar_start_ny`. Empty when the file does not exist."""
-    f = Path(root) / f"{future.strip('/')}_1min.parquet"
-    if not f.exists():
+def recorded_1min(future: str = "ES", rec: Path = REC) -> pd.DataFrame:
+    """The future's 1-minute candles saved by the live map (recorder stream fut_bars), in the archive's layout: index
+    = bar START (New York), columns open, high, low, close, volume. The last complete version of each minute is kept
+    (a minute seen only while it was still forming is left out). Empty when nothing was recorded."""
+    d = Path(rec) / "fut_bars" / future.strip("/")
+    fs = sorted(d.glob("*/*.parquet")) if d.exists() else []
+    if not fs:
         return pd.DataFrame()
-    b = pd.read_parquet(f)
+    b = pd.concat([pd.read_parquet(f) for f in fs], ignore_index=True)
+    b = b[b.complete.astype(bool)].sort_values("t_recv_utc", kind="stable").drop_duplicates("bar_start_ny", keep="last")
+    b = b.set_index(pd.DatetimeIndex(b.bar_start_ny).tz_convert("America/New_York")).sort_index()
+    b.index.name = "t_ny"
+    return b[["open", "high", "low", "close", "volume"]].astype(float)
+
+
+def bars_1min(future: str = "ES", archive: Path | None = ARCHIVE, rec: Path | None = None) -> pd.DataFrame:
+    """1-minute bars of the future (index = bar START, New York): the bars the live map recorded (`rec`), with the
+    file <archive>/<future>_1min.parquet (Yahoo or Schwab archiver) filling minutes the recorder does not have.
+    Recorded bars win where both exist. Empty when neither has anything."""
+    parts = []
+    if rec is not None:
+        r = recorded_1min(future, rec)
+        if len(r):
+            parts.append(r.assign(src="recorded"))
+    f = Path(archive) / f"{future.strip('/')}_1min.parquet" if archive is not None else None
+    if f is not None and f.exists():
+        a = pd.read_parquet(f)
+        idx = a.index if a.index.tz is not None else a.index.tz_localize("America/New_York")
+        a.index = idx.tz_convert("America/New_York")
+        parts.append(a[["open", "high", "low", "close", "volume"]].astype(float).assign(src="archive"))
+    if not parts:
+        return pd.DataFrame()
+    b = pd.concat(parts)
+    b = b[~b.index.duplicated(keep="first")].sort_index()
+    b.index.name = "t_ny"
+    return b
+
+
+def es_1min(future: str = "ES", root: Path = ARCHIVE, rec: Path | None = None) -> pd.DataFrame:
+    """The 1-minute bars of the future (bars_1min: recorded by the live map when `rec` is given, the archive file
+    filling gaps), indexed by the bar's END in UTC (a bar's close is known only then), with the bar start kept as
+    `bar_start_ny`. Empty when there are none."""
+    b = bars_1min(future, root, rec)
+    if b.empty:
+        return b
     b["bar_start_ny"] = b.index
     b.index = (b.index + pd.Timedelta(minutes=1)).tz_convert("UTC")
     b.index.name = "t_utc"

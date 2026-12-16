@@ -104,7 +104,7 @@ def frame(symbol: str, start, end=None, root: Path = ld.REC, scope: str = "auto"
                 out[k] = last[scol]
     out["es_src"] = "recorded"
     fut = ld.FUTURE.get(symbol.replace("$", ""), "ES")
-    bars = ld.es_1min(fut, archive)
+    bars = ld.es_1min(fut, archive, rec=root)
     out = fill_price(out, bars, ld.days_of(start, end))
     out["greeks_src"] = "all expiries" if use_term else "0DTE"
     out = out.reset_index().rename(columns={"t": "t_ny"})

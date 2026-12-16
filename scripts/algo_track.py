@@ -30,6 +30,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from quant.live import algo_models as am  # noqa: E402
 from quant.live import algo_track as at  # noqa: E402
 from quant.live import algo_twoday as tw  # noqa: E402
+from quant.live import levels as lv  # noqa: E402
+from quant.live import model_library as ml  # noqa: E402
 from algo_two_day import write_sections  # noqa: E402
 
 
@@ -42,12 +44,16 @@ def main(argv=None) -> int:
     ap.add_argument("--account", type=float, default=25_000)
     ap.add_argument("--allow-no-greeks", action="store_true", help="run even if a day has no greeks recorded (the charm "
                     "and greek candidates then just copy their base settings)")
+    ap.add_argument("--library", nargs="?", const="reports/algo/library/library.csv", default=None,
+                    help="also follow every model of the model library (scripts/build_library.py; default file "
+                         "reports/algo/library/library.csv): library_ledger.csv and library_track_<day>.csv")
     ap.add_argument("--demo", action="store_true")
     a = ap.parse_args(argv)
     costs = am.Costs()
     cands = at.candidates()
     models = {k: m for k, (_, _, m) in cands.items()}
 
+    root = None
     if a.demo:
         days = sorted(a.day or ["2026-12-15", "2026-12-16"])
         bars, greeks = tw.synthetic_runs(tuple(days))
@@ -77,6 +83,8 @@ def main(argv=None) -> int:
                   "just copy their base settings, so nothing was written. Check --root (usually "
                   "data/schwab/gex_cloud/rec, after scripts/pull_from_vm.sh), or pass --allow-no-greeks.")
             return 1
+    for d in days:                         # the price levels (flip, walls, PDH/PDL, Asia/London...) for the level models
+        greeks[d] = lv.with_levels(greeks[d], lv.frame(bars[d], d, root))
 
     out = Path(a.out) if a.out else ROOT / "reports" / "algo" / ("track-DEMO" if a.demo else "track")
     out.mkdir(parents=True, exist_ok=True)
@@ -134,6 +142,61 @@ def main(argv=None) -> int:
     if len(oos_days):
         print(sc[["model_id", "role", "oos_days", "oos_total_usd", "oos_vs_base_usd", "oos_days_beat_base"]].to_string(index=False))
     print(f"\nfiles: {sheet} and {lp}")
+    if a.library:
+        return track_library(a, days, bars, greeks, costs, out)
+    return 0
+
+
+def track_library(a, days, bars, greeks, costs, out) -> int:
+    """Every model of the library on `days`: library_ledger.csv (a day run again replaces its rows) and
+    library_track_<last day>.csv (SUMMARY, LEADERS, STACKS, SCORECARD, DAY)."""
+    path = Path(a.library) if Path(a.library).is_absolute() else ROOT / a.library
+    if not path.exists():
+        print(f"no library at {path}: run scripts/build_library.py first")
+        return 1
+    lib, models = ml.load_library(path)
+    lib = lib[lib.in_latest_build.astype(bool)] if "in_latest_build" in lib else lib
+    models = {k: models[k] for k in lib.library_id}
+    print(f"library: {len(models)} models ...", flush=True)
+    runs = tw.run_days(days, bars, greeks, models, costs)
+    new = []
+    for d in days:
+        r = runs[d]
+        eq = tw.equity({d: r}, list(models) + ["SHORT_HOLD"], costs)
+        st = tw.equity_stats(eq, list(models) + ["SHORT_HOLD"])
+        new.append(ml.day_rows(d, r["res"], st, lib))
+    lp = out / "library_ledger.csv"
+    old = pd.read_csv(lp) if lp.exists() else None
+    ledger = ml.merge_ledger(old, pd.concat(new, ignore_index=True))
+    ledger.to_csv(lp, index=False)
+    sc = ml.scorecard(ledger, lib)
+    stk = ml.stack_record(ledger, lib)
+    last = days[-1]
+    today = ledger[ledger.day == last].sort_values("pnl_usd", ascending=False)
+    oos = ledger[ledger["sample"] == "out-of-sample"]
+    lead = sc[sc.leader.astype(bool)]
+    summ = pd.DataFrame([
+        ("Library", f"{len(models)} models in {lib.cluster.nunique()} clusters ({path})"),
+        ("Days in the library ledger", ", ".join(sorted(ledger.day.unique()))),
+        ("Out-of-sample model-days", f"{len(oos):,}"),
+        (f"{last}: models up / down / flat", f"{int((today.pnl_usd > 0).sum())} / {int((today.pnl_usd < 0).sum())} / "
+                                            f"{int((today.pnl_usd == 0).sum())}"),
+        (f"{last}: short-and-hold", f"{float(today.short_hold_usd.iloc[0]):,.2f} $" if len(today) else ""),
+        ("How to read", "each model counts only the days after its picked_through date; the stacks are the best cluster "
+                        "leaders (by in-sample PnL per drawdown) at 1/N contract each")], columns=["Item", "Value"])
+    sheet = out / f"library_track_{last}.csv"
+    write_sections(sheet, [
+        ("SUMMARY", summ),
+        ("STACKS of the cluster leaders, out-of-sample days only", stk),
+        ("CLUSTER LEADERS, out-of-sample", lead),
+        ("SCORECARD: every library model, out-of-sample (most days, then total)", sc),
+        (f"DAY {last}: every library model", today),
+    ])
+    print(f"library: {int((today.pnl_usd > 0).sum())} of {len(today)} models up on {last}; "
+          f"out-of-sample model-days so far {len(oos):,}")
+    if len(stk):
+        print(stk.drop(columns="model_ids").to_string(index=False))
+    print(f"files: {sheet} and {lp}")
     return 0
 
 

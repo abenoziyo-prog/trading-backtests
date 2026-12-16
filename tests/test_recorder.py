@@ -164,3 +164,66 @@ def test_the_live_loop_records_each_snapshot_without_changing_the_map(tmp_path, 
     assert np.allclose(s.net.to_numpy(), g.net_gex.to_numpy()) and np.allclose(s.futLast.to_numpy(), g.fut_last.to_numpy())
     assert len(ld.read("term_exp", "SPX", day, root=tmp_path / "rec")) == 3
     assert ld.read("term_exp", "SPX", day, root=tmp_path / "rec").t_recv_utc.notna().all()
+
+
+def _candles(t0, closes, vol=100):
+    ms = int(pd.Timestamp(t0).timestamp() * 1000)
+    return [dict(datetime=ms + i * 60_000, open=c - 1, high=c + 1, low=c - 2, close=c, volume=vol + i) for i, c in enumerate(closes)]
+
+
+def test_future_bars_are_recorded_once_per_change_and_read_back_complete(tmp_path):
+    rec = Recorder(tmp_path, flush_s=3600, start=False)
+    t0 = pd.Timestamp("2026-12-15 10:00", tz=NY)
+    # three requests: the 10:02 minute is still forming in the first two, then it is complete
+    rec.bars("/ES", (t0 + pd.Timedelta(minutes=2, seconds=20)).to_pydatetime(), _candles(t0, [7000.0, 7001.0, 7002.0]))
+    rec.bars("/ES", (t0 + pd.Timedelta(minutes=2, seconds=30)).to_pydatetime(), _candles(t0, [7000.0, 7001.0, 7003.0]))
+    rec.bars("/ES", (t0 + pd.Timedelta(minutes=3, seconds=5)).to_pydatetime(), _candles(t0, [7000.0, 7001.0, 7003.5, 7004.0]))
+    rec.flush(final=True)
+    raw = pd.concat(pd.read_parquet(f) for f in (tmp_path / "fut_bars" / "ES").glob("*/*.parquet"))
+    assert len(raw) == 3 + 1 + 2          # unchanged complete minutes are not written again
+    b = ld.recorded_1min("ES", tmp_path)
+    assert list(b.index) == list(pd.date_range(t0, periods=3, freq="1min", tz=NY))   # 10:03 never completed: left out
+    assert list(b.close) == [7000.0, 7001.0, 7003.5] and b.volume.iloc[2] == 102
+
+
+def test_recorded_bars_win_and_the_archive_fills_the_gaps(tmp_path):
+    rec = Recorder(tmp_path / "rec", flush_s=3600, start=False)
+    t0 = pd.Timestamp("2026-12-15 10:00", tz=NY)
+    rec.bars("/ES", (t0 + pd.Timedelta(minutes=5)).to_pydatetime(), _candles(t0 + pd.Timedelta(minutes=2), [7100.0, 7101.0]))
+    rec.flush(final=True)
+    idx = pd.date_range(t0, periods=5, freq="1min", tz=NY, name="time")
+    pd.DataFrame(dict(open=1.0, high=1.0, low=1.0, close=[7000.0, 7001.0, 7002.0, 7003.0, 7004.0], volume=1),
+                 index=idx).to_parquet(tmp_path / "ES_1min.parquet")
+    b = ld.bars_1min("ES", tmp_path, tmp_path / "rec")
+    assert list(b.close) == [7000.0, 7001.0, 7100.0, 7101.0, 7004.0]
+    assert list(b.src) == ["archive", "archive", "recorded", "recorded", "archive"]
+    e = ld.es_1min("ES", tmp_path, rec=tmp_path / "rec")
+    assert e.index[2] == pd.Timestamp("2026-12-15 10:03", tz=NY) and e.close.iloc[2] == 7100.0
+
+
+def test_the_map_hands_every_candle_list_to_the_recorder_and_backfills(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("gex_live_bars", Path(__file__).resolve().parents[1] / "bots/gex_live.py")
+    live = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live)
+    t0 = pd.Timestamp("2026-12-15 10:00", tz=NY)
+    candles = _candles(t0, [7000.0, 7001.0])
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return dict(candles=candles)
+
+    asked = []
+    client = SimpleNamespace(get_price_history_every_minute=lambda sym, **k: asked.append((sym, k)) or Resp())
+    got = []
+    monkeypatch.setattr(live, "BAR_SINK", lambda fut, recv, c: got.append((fut, len(c))))
+    px = live.last_price(client, "/ES", datetime.now(NY))
+    assert px[0] == 7001.0 and got == [("/ES", 2)]
+    live.last_price(client, "SPY", datetime.now(NY))          # an ETF price is not a future bar
+    assert got == [("/ES", 2)]
+    rec = Recorder(tmp_path, flush_s=3600, start=False)
+    assert live.backfill_bars(client, rec, "/ES", 15) == 2
+    k = asked[-1][1]
+    assert k["need_extended_hours_data"] and (k["end_datetime"] - k["start_datetime"]).days == 15

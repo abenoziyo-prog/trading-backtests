@@ -119,19 +119,22 @@ class Model:
 
 # ---------------------------------------------------------------- data
 
-def load_bars(day: str, archive: Path, future: str = "ES") -> pd.DataFrame:
-    """1-minute bars of the future from the archive file <archive>/<future>_1min.parquet (index = bar START, New York),
-    re-indexed by bar END (New York), all hours kept (the MAs warm up on the prior session; VWAP resets at 09:30).
-    Columns open, high, low, close, volume. Only bars up to the day's 16:00 are kept."""
-    f = Path(archive) / f"{future}_1min.parquet"
-    if not f.exists():
-        raise FileNotFoundError(f"{f} not found: run scripts/fetch_es_volume.py --day {day} first")
-    b = pd.read_parquet(f)
-    idx = b.index if b.index.tz is not None else b.index.tz_localize(NY)
-    b.index = idx.tz_convert(NY) + pd.Timedelta(minutes=1)
+def load_bars(day: str, archive: Path | None, future: str = "ES", rec: Path | None = None) -> pd.DataFrame:
+    """1-minute bars of the future, re-indexed by bar END (New York), all hours kept (the MAs warm up on the prior
+    session; VWAP resets at 09:30). Columns open, high, low, close, volume. Only bars up to the day's 16:00 are kept.
+    Source: the bars the live map recorded under `rec` (recorder stream fut_bars), with the file
+    <archive>/<future>_1min.parquet (Schwab archiver or Yahoo) filling minutes the recorder does not have."""
+    from quant.live import livedata as ld
+    b = ld.bars_1min(future, archive, rec)
+    end = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=16)
+    if b.empty or not ((b.index >= end - pd.Timedelta(hours=6, minutes=30)) & (b.index < end)).any():
+        raise FileNotFoundError(f"no 1-minute {future} bars for {day}: not in the recorded bars under {rec} nor in "
+                                f"{archive}/{future}_1min.parquet (python bots/schwab_archiver.py --symbols /{future} "
+                                f"or scripts/fetch_es_volume.py --day {day})")
+    b = b.copy()
+    b.index = b.index + pd.Timedelta(minutes=1)
     b.index.name = "t_ny"
     b = b[["open", "high", "low", "close", "volume"]].astype(float)
-    end = pd.Timestamp(day, tz=NY) + pd.Timedelta(hours=16)
     return b[(b.index <= end) & (b.index > end - pd.Timedelta(days=4))].sort_index()
 
 

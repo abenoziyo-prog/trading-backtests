@@ -381,8 +381,10 @@ def write_sheet(path: Path, day: str, account: float, costs, bench: pd.DataFrame
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--day", default="2026-12-14")
-    ap.add_argument("--archive", default="data/yahoo", help="folder with ES_1min.parquet (scripts/fetch_es_volume.py)")
-    ap.add_argument("--root", default=None, help="recorder folder for the greek filters (e.g. data/schwab/gex_cloud/rec)")
+    ap.add_argument("--archive", default="data/yahoo", help="folder with ES_1min.parquet (Yahoo or bots/schwab_archiver.py); "
+                    "only fills minutes the live map did not record")
+    ap.add_argument("--root", default=None, help="recorder folder (e.g. data/schwab/gex_cloud/rec): the greeks and the "
+                    "1-minute ES bars the live map recorded")
     ap.add_argument("--out", default=None)
     ap.add_argument("--slip", type=float, default=am.TICK, help="points of slippage per market fill (default 1 tick)")
     ap.add_argument("--commission", type=float, default=2.50, help="$ per side per contract")
@@ -399,10 +401,18 @@ def main(argv=None) -> int:
         bars = am.synthetic_day(a.day)
         greeks = am.synthetic_greeks(bars, a.day)
     else:
-        bars = am.load_bars(a.day, ROOT / a.archive if not Path(a.archive).is_absolute() else Path(a.archive))
+        root = (Path(a.root) if Path(a.root).is_absolute() else ROOT / a.root) if a.root else None
+        arch = ROOT / a.archive if not Path(a.archive).is_absolute() else Path(a.archive)
+        try:
+            bars = am.load_bars(a.day, arch, rec=root)
+        except FileNotFoundError as exc:
+            print(exc)
+            return 1
+        from quant.live import livedata as ld
+        n_rec = len(ld.recorded_1min("ES", root)) if root is not None else 0
+        print(f"1-minute bars: {'recorded by the live map, ' if n_rec else ''}{arch.name}/ES_1min.parquet filling gaps")
         greeks = None
         if a.root:
-            root = Path(a.root) if Path(a.root).is_absolute() else ROOT / a.root
             greeks = am.load_greeks(a.day, root)
             if greeks is None or greeks.empty:
                 print(f"no greeks recorded for {a.day} under {root}: greek filters skipped")

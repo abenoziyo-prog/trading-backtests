@@ -21,6 +21,10 @@ Streams (one folder each), under data/schwab/gex/rec/<stream>/<SYMBOL>/<YYYY-MM-
                 quant.live.gex.exposures() recomputes any greek from it
   page          once a minute: the whole page data as JSON (everything drawn, including the text), to replay a view
   fut_quotes    with --stream only: every quote message of the future (last, bid, ask), stamped when it arrived
+  fut_bars      the future's 1-minute candles (open, high, low, close, volume) from the price requests the map makes
+                anyway (each returns the last 20 minutes), plus a backfill of the last BACKFILL_DAYS days when the map
+                starts. A candle is written again only when it changed; `complete` is False for the minute still
+                forming. livedata.recorded_1min() keeps the last complete version of each minute.
 
 Every row carries the same clock columns, so the streams join on time:
   t_snap_ny     the snapshot's own clock (the `asof` of gex_live.csv, there cut to the second), New York
@@ -50,7 +54,9 @@ NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
 FLUSH_S = 60.0     # seconds between part files
 BAND = 0.05        # share of the price each side of it kept in strikes0 (0 = every strike)
-STREAMS = ("snap", "strikes0", "term_exp", "term_strike", "term_chain", "fut_quotes", "page")
+STREAMS = ("snap", "strikes0", "term_exp", "term_strike", "term_chain", "fut_quotes", "page", "fut_bars")
+BACKFILL_DAYS = 15  # days of 1-minute candles of the future recorded when the map starts (one request per future)
+BAR_KEEP_S = 3 * 3600   # how long a candle's last written version is remembered (to skip unchanged rewrites)
 PAGE_EVERY = 60.0   # seconds between full copies of the page data (stream `page`)
 SIDE_COLS = ("iv", "bid", "ask", "mark")   # per side and strike in strikes0, with open interest and volume
 # page keys that are text meant for reading, not numbers: left out of the snap rows
@@ -208,6 +214,7 @@ class Recorder:
         self.last_error: str | None = None
         self.written = 0   # bytes written in part files
         self.page_at: dict[str, float] = {}
+        self.bar_seen: dict[str, dict[int, tuple]] = {}   # per symbol: candle start (ms) -> last written values
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="recorder", daemon=True) if start else None
@@ -233,6 +240,11 @@ class Recorder:
     def quote(self, symbol: str, recv: datetime, last: float | None, bid: float | None, ask: float | None) -> None:
         self.q.put(("quote", symbol, recv, last, bid, ask))
 
+    def bars(self, symbol: str, recv: datetime, candles: list[dict]) -> None:
+        """Schwab price-history candles of the future (dicts with datetime in ms, open, high, low, close, volume)."""
+        if candles:
+            self.q.put(("bars", symbol, recv, list(candles)))
+
     # -- the writer thread ------------------------------------------------------------------------------------------
     def _build(self, item) -> list[tuple[str, str, datetime, pd.DataFrame]]:
         kind, symbol = item[0], folder(item[1])
@@ -254,10 +266,38 @@ class Recorder:
         if kind == "term":
             _, _, now, fid, sent, recv, c, g, spot = item
             return [(k, symbol, now, v) for k, v in term_rows(symbol, fid, clock(now, sent, recv), c, g, spot).items()]
+        if kind == "bars":
+            _, _, recv, candles = item
+            return [("fut_bars", symbol, recv, df)] if len(df := self._bar_rows(symbol, recv, candles)) else []
         _, _, recv, last, bid, ask = item
         r = _t(recv)
         return [("fut_quotes", symbol, recv, pd.DataFrame([dict(symbol=symbol, t_recv_utc=r, t_recv_ny=r.tz_convert(NY),
                                                                  last=last, bid=bid, ask=ask)]))]
+
+    def _bar_rows(self, symbol: str, recv: datetime, candles: list[dict]) -> pd.DataFrame:
+        r = _t(recv)
+        now_ms = r.timestamp() * 1000
+        seen = self.bar_seen.setdefault(symbol, {})
+        rows = []
+        for c in candles:
+            ms = int(c["datetime"])
+            vals = tuple(float(c.get(k, np.nan)) for k in ("open", "high", "low", "close", "volume"))
+            done = ms + 60_000 <= now_ms
+            if seen.get(ms) == vals + (done,):
+                continue
+            seen[ms] = vals + (done,)
+            rows.append((ms, *vals, done))
+        for ms in [k for k in seen if k < now_ms - BAR_KEEP_S * 1000]:
+            del seen[ms]
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows, columns=["ms", "open", "high", "low", "close", "volume", "complete"])
+        start = pd.to_datetime(df.pop("ms"), unit="ms", utc=True)
+        df.insert(0, "bar_start_ny", start.dt.tz_convert(NY))
+        df.insert(0, "symbol", symbol)
+        df["t_recv_utc"] = r
+        df["t_recv_ny"] = r.tz_convert(NY)
+        return df
 
     def _take(self, item) -> None:
         try:

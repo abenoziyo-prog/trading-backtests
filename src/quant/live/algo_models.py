@@ -90,7 +90,7 @@ class Model:
     tp_sd: float | None = None      # take profit at VWAP -/+ k SD
     stop: str = "none"              # none, pts:<n>, vwap, or_high, or_mid
     reentry: bool = True            # stack_vwap: re-enter while the condition holds; regime_cross: every cross
-    level: str = "fast"             # pullback: fast, mid, sd1
+    level: str = "fast"             # pullback: fast, mid, sd1; level_break / level_retest: LEVEL_GROUPS names or "any"
     k: float = 1.0                  # band_break: entry band; orb_vwap: opening range minutes
     greek: str = "none"             # greek entry filter: none, or tokens "greek:cond" joined by "&" (see greek_ok)
     gexit: str = "none"             # greek exit: none, or a greek whose 5-min change turns against the trade
@@ -102,6 +102,7 @@ class Model:
     htf_exit: bool = False          # also exit when every listed higher-timeframe candle turns against the trade
     csize: str = "none"             # charm sizing: none, or "z<w>:<thr>[:<mult>]" (see the module text)
     cexit: str = "none"             # charm exit: none, or "z<w>:<thr>[:win|:be]" (see the module text)
+    lsize: str = "none"             # level / context sizing: none, or greek_ok tokens; 2 contracts where they all hold
     short_vwap: bool = True         # swing: shorts only below VWAP
     long_vwap: bool = False         # swing: longs only above VWAP
     extra: dict = field(default_factory=dict)
@@ -115,8 +116,10 @@ class Model:
         p.append(f"stop={self.stop}")
         if self.family in ("stack_vwap", "regime_cross"):
             p.append(f"{'reentry' if self.family == 'stack_vwap' else 'every_cross'}={self.reentry}")
-        if self.family == "pullback":
+        if self.family in ("pullback", "level_break", "level_retest"):
             p.append(f"level={self.level}")
+        if self.family == "level_retest":
+            p.append(f"tolerance={self.k:g}pts")
         if self.family == "band_break":
             p.append(f"entry_band={self.k:g}sd")
         if self.family == "orb_vwap":
@@ -134,6 +137,8 @@ class Model:
             p.append(f"charm_size={self.csize}")
         if self.cexit != "none":
             p.append(f"charm_exit={self.cexit}")
+        if self.lsize != "none":
+            p.append(f"level_size={self.lsize}")
         return " ".join(p)
 
 
@@ -220,6 +225,9 @@ DEXIT_WORDS = {
     "vwapsd": "take profit when price is {k} SDs from VWAP",
     "vwaprange": "take profit when price is {k} x the typical daily range (prior 10 sessions) from VWAP",
     "giveback": "exit when open profit gives back {pct}% of its peak (once the peak is at least 1 ATR)",
+    "lvtp": "take profit one tick before the nearest level at least {k} pts past the entry (walls, flip, PDH/PDL, "
+            "Asia/London/overnight, opening range; fixed at entry)",
+    "lvstop": "level stop: {k} pts beyond the nearest level behind the best close since entry (it trails as levels break)",
 }
 
 
@@ -254,6 +262,10 @@ def dyn_levels(spec: str, b: pd.DataFrame, i: int, d: int, best_px: float, best_
             tgt = vw + d * k * sd
         elif name == "vwaprange" and np.isfinite(rng):
             tgt = vw + d * k * rng
+        elif name == "lvstop":
+            lvl = level_behind(b.iloc[i], best_close, d)
+            if np.isfinite(lvl):
+                stop = tighter(stop, lvl - d * k)
     return stop, tgt, band
 
 
@@ -450,6 +462,22 @@ def signals(b: pd.DataFrame, m: Model, d: int) -> dict:
             after = b.index > t0 + pd.Timedelta(minutes=n)
             entry = after & _cross_below(c, pd.Series(brk, index=b.index)) & below_vwap
             m.extra = {"or_lo": r_lo, "or_hi": r_hi}
+    elif m.family in ("level_break", "level_retest"):
+        # level_break: a close through a level in the trade's direction (short: under a support level) while on the
+        # trade's side of VWAP; level_retest: a bar that reaches back to a level and closes away from it again (short:
+        # the high tags a level from below and the close is under it), the broken-support-turned-resistance retest
+        tol = float(m.k) if m.family == "level_retest" else 0.0
+        hit = pd.Series(False, index=b.index)
+        for col in level_group(m.level, d, retest=m.family == "level_retest"):
+            if col not in b:
+                continue
+            L = pd.to_numeric(b[col], errors="coerce") * s
+            if m.family == "level_break":
+                hit |= _cross_below(c, L).fillna(False)
+            else:
+                away = c.shift(1).rolling(RETEST_LOOK, min_periods=1).min() <= L - RETEST_AWAY   # it left the level first
+                hit |= ((hi >= L - tol) & (c < L) & (c.shift(1) < L.shift(1)) & away).fillna(False)
+        entry = hit & below_vwap
     if m.tp_sd is not None:
         tp = b.vwap + d * m.tp_sd * b.sd           # short: vwap - k sd
     # exits (signal at close, fill next open)
@@ -479,7 +507,18 @@ def greek_ok(b: pd.DataFrame, spec: str, d: int) -> pd.Series:
     ok = pd.Series(True, index=b.index)
     for tok in spec.split("&"):
         g, cond = tok.split(":")
-        if g == "cell":
+        if g in LEVEL_COLS and cond in ("with", "against"):     # price's side of a level (quant.live.levels)
+            v = pd.to_numeric(b[g], errors="coerce") if g in b else pd.Series(np.nan, index=b.index)
+            x = (b.close - v) * d > 0 if cond == "with" else (b.close - v) * d < 0
+        elif g == "room":                     # the nearest level ahead of the trade is at least k pts away (or none)
+            x = level_room(b, d) >= float(cond)
+        elif g == "tod":                      # bar END time within HHMM-HHMM (New York)
+            a, z = cond.split("-")
+            hm = b.index.hour * 100 + b.index.minute
+            x = pd.Series((hm > int(a)) & (hm <= int(z)), index=b.index)
+        elif g == "ext":                      # no more than k session SDs past VWAP in the trade's direction
+            x = (b.close - b.vwap) * d <= float(cond) * b.sd
+        elif g == "cell":
             x = (b["cell_kind"] == cond) if "cell_kind" in b else pd.Series(False, index=b.index)
         elif cond in ("neg", "pos"):
             v = pd.to_numeric(b[g], errors="coerce") if g in b else pd.Series(np.nan, index=b.index)
@@ -495,6 +534,58 @@ def greek_ok(b: pd.DataFrame, spec: str, d: int) -> pd.Series:
 
 GREEK_WORDS = {"neg": "negative", "pos": "positive", "with": "moving with the trade over 5 min (falling for a short)",
                "against": "moving against the trade over 5 min (rising for a short)"}
+# price levels (quant.live.levels) the filters, exits and sizing can read; the all-expiries gamma flip sits 150-250 pts
+# from price on 12-14/12-15, so it is regime context (flip_all:with) but not a target or a stop
+LEVEL_COLS = ("pdh", "pdl", "asia_h", "asia_l", "lon_h", "lon_l", "onh", "onl", "orh", "orl",
+              "flip", "cwall", "pwall", "flip_all", "vflip_all")
+EXIT_LEVELS = tuple(c for c in LEVEL_COLS if c != "flip_all")
+LEVEL_NAMES = {"pdh": "the prior-day high", "pdl": "the prior-day low", "asia_h": "the Asia high", "asia_l": "the Asia low",
+               "lon_h": "the London high", "lon_l": "the London low", "onh": "the overnight high", "onl": "the overnight low",
+               "orh": "the 15-min opening-range high", "orl": "the 15-min opening-range low", "flip": "the 0DTE gamma flip",
+               "cwall": "the call wall", "pwall": "the put wall", "flip_all": "the all-expiries gamma flip",
+               "vflip_all": "the all-expiries vanna flip"}
+
+
+def level_room(b: pd.DataFrame, d: int, cols: tuple = EXIT_LEVELS) -> pd.Series:
+    """Points from the close to the nearest level AHEAD of a trade in direction d (short: the highest level below the
+    close); +inf where no level is ahead."""
+    have = [c for c in cols if c in b]
+    if not have:
+        return pd.Series(np.inf, index=b.index)
+    gap = b[have].sub(b.close, axis=0).mul(d)          # > 0: the level is ahead of the trade
+    return gap.where(gap > 0).min(axis=1).fillna(np.inf)
+
+
+def level_ahead(row: pd.Series, close: float, d: int, buf: float, cols: tuple = EXIT_LEVELS) -> float:
+    """The nearest level at least `buf` pts ahead of `close` in direction d (nan when none)."""
+    v = np.array([row[c] for c in cols if c in row.index], dtype=float)
+    v = v[np.isfinite(v) & ((v - close) * d >= buf)]
+    return float(v[np.argmin(np.abs(v - close))]) if len(v) else np.nan
+
+
+def level_behind(row: pd.Series, close: float, d: int, cols: tuple = EXIT_LEVELS) -> float:
+    """The nearest level behind `close` (short: the lowest level above it), nan when none."""
+    v = np.array([row[c] for c in cols if c in row.index], dtype=float)
+    v = v[np.isfinite(v) & ((v - close) * d < 0)]
+    return float(v[np.argmin(np.abs(v - close))]) if len(v) else np.nan
+
+
+RETEST_AWAY = 3.0          # level_retest: price must have closed this many pts past the level ...
+RETEST_LOOK = 10           # ... within this many bars before it comes back to it
+LEVEL_GROUPS = {"or": ("orl", "orh"), "on": ("onl", "onh"), "asia": ("asia_l", "asia_h"), "lon": ("lon_l", "lon_h"),
+                "pd": ("pdl", "pdh"), "wall": ("pwall", "cwall"), "flip": ("flip", "flip")}
+
+
+def level_group(spec: str, d: int, retest: bool = False) -> list[str]:
+    """The level columns a level_break / level_retest model watches: a group name of LEVEL_GROUPS (or "any"),
+    several joined by "+". A break short watches the group's support (orl, onl...), a break long its resistance;
+    a retest watches both members (a broken low and an untested high can each be the level price returns to)."""
+    names = list(LEVEL_GROUPS) if spec == "any" else spec.split("+")
+    out = []
+    for n in names:
+        lo, hi = LEVEL_GROUPS[n]
+        out += [lo, hi] if retest else [lo if d < 0 else hi]
+    return list(dict.fromkeys(out))
 
 
 def greek_words(spec: str) -> str:
@@ -502,7 +593,19 @@ def greek_words(spec: str) -> str:
     out = []
     for tok in spec.split("&"):
         g, cond = tok.split(":")
-        out.append(f"grid cell {cond}" if g == "cell" else f"net {g} {GREEK_WORDS[cond]}")
+        if g in LEVEL_COLS and cond in ("with", "against"):
+            out.append(f"price on the trade's side of {LEVEL_NAMES[g]} (below it for a short)" if cond == "with"
+                       else f"price on the far side of {LEVEL_NAMES[g]} (above it for a short)")
+        elif g == "room":
+            out.append(f"the nearest level ahead (walls, flip, PDH/PDL, Asia/London/overnight, opening range) is at "
+                       f"least {cond} pts away")
+        elif g == "tod":
+            a, z = cond.split("-")
+            out.append(f"the time is {a[:2]}:{a[2:]}-{z[:2]}:{z[2:]}")
+        elif g == "ext":
+            out.append(f"price is no more than {cond} SD past VWAP in the trade's direction")
+        else:
+            out.append(f"grid cell {cond}" if g == "cell" else f"net {g} {GREEK_WORDS[cond]}")
     return " and ".join(out)
 
 
@@ -545,6 +648,9 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
     cs_v = b[cs_col].to_numpy(float) if cs_col in b else None
     cx_col, cx_thr, cx_how = charm_spec(m.cexit) if m.cexit != "none" else (None, np.nan, "")
     cx_v = b[cx_col].to_numpy(float) if cx_col in b else None
+    ls_ok = {d: greek_ok(b, m.lsize, d).to_numpy(bool) for d in dirs} if m.lsize != "none" else None
+    lv_buf = next((float(x.split(":")[1]) for x in m.dexit.split("&") if x.startswith("lvtp:")), None) if dyn else None
+    lv_tp = np.nan
 
     def close_trade(i, px, why, slip=True):
         nonlocal pos
@@ -567,6 +673,12 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
             stop = stop_level(m, b, i, entry_px, pos)
             tp_prev = sig[pos]["tp"][i - 1] if i > 0 else np.nan
             best_px, best_close, peak, band = entry_px, entry_px, 0.0, 0
+            lv_tp = np.nan
+            if lv_buf is not None and i > 0:                 # the level ahead, known at the signal bar's close
+                lvl = level_ahead(b.iloc[i - 1], entry_px, pos, lv_buf)
+                lv_tp = lvl - pos * TICK if np.isfinite(lvl) else np.nan
+            if np.isfinite(lv_tp):
+                tp_prev = lv_tp if not np.isfinite(tp_prev) else (max(tp_prev, lv_tp) if pos < 0 else min(tp_prev, lv_tp))
         pend_entry = 0
         if pos:
             d = pos
@@ -586,6 +698,8 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
             if sig[pos]["exit"][i]:
                 pend_exit = True
             tp_prev = sig[pos]["tp"][i]
+            if np.isfinite(lv_tp):
+                tp_prev = lv_tp if not np.isfinite(tp_prev) else (max(tp_prev, lv_tp) if pos < 0 else min(tp_prev, lv_tp))
             if dyn:
                 d = pos
                 best_px = min(best_px, lo[i]) if d < 0 else max(best_px, h[i])
@@ -615,6 +729,8 @@ def run(b: pd.DataFrame, m: Model, costs: Costs = Costs()) -> list[dict]:
                     pend_exit = True
                 pend_entry = d
                 pend_size = cs_mult if (cs_v is not None and np.isfinite(cs_v[i]) and d * cs_v[i] >= cs_thr) else 1
+                if ls_ok is not None and ls_ok[d][i]:
+                    pend_size = max(pend_size, CHARM_MULT)
                 break
     return trades
 
@@ -653,6 +769,15 @@ def describe(m: Model) -> str:
             ltrig = (f"{ma} {f} crosses over {ma} {mi}" if m.trig == "cross" else f"{ma} {f} > {mi} > {sl} forms")
             out.append(f"long when {ltrig}" + (" while above VWAP" if m.long_vwap else " (VWAP not required)"))
         out.append(f"close each trade on the opposite {ma} {f}/{mi} cross (and reverse if the other side qualifies)")
+    elif m.family in ("level_break", "level_retest"):
+        names = lambda cols: ", ".join(LEVEL_NAMES[x].replace("the ", "", 1) for x in cols)
+        if m.family == "level_break":
+            out = [f"Short a close under a support level ({names(level_group(m.level, -1))}) while below VWAP"]
+        else:
+            out = [f"Short a bar whose high comes back to within {m.k:g} pts of a level it had left by {RETEST_AWAY:g}+ pts "
+                   f"({names(level_group(m.level, -1, retest=True))}) and closes back under it, while below VWAP"]
+        if m.exit != "none":
+            out.append(f"exit on {exits[m.exit]}")
     else:
         out = [m.family]
     out += [x for x in (tp, stop) if x]
@@ -661,6 +786,8 @@ def describe(m: Model) -> str:
     if m.gexit != "none":
         out.append(f"also exit when net {m.gexit} turns against the trade over 5 min (possible reversal)")
     out += charm_words(m)
+    if m.lsize != "none":
+        out.append(f"trade {CHARM_MULT} contracts when {greek_words(m.lsize)}")
     if m.htf != "none":
         out.append(htf_words(m.htf, m.htf_exit))
     if m.dexit != "none":

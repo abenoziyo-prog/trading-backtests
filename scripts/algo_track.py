@@ -40,6 +40,8 @@ def main(argv=None) -> int:
     ap.add_argument("--root", default="data/schwab/gex_cloud/rec", help="recorder folder: greeks and recorded ES bars")
     ap.add_argument("--out", default=None, help="folder for ledger.csv and the sheet (default reports/algo/track)")
     ap.add_argument("--account", type=float, default=25_000)
+    ap.add_argument("--allow-no-greeks", action="store_true", help="run even if a day has no greeks recorded (the charm "
+                    "and greek candidates then just copy their base settings)")
     ap.add_argument("--demo", action="store_true")
     a = ap.parse_args(argv)
     costs = am.Costs()
@@ -69,6 +71,12 @@ def main(argv=None) -> int:
             g = am.load_greeks(d, root)
             greeks[d] = g if g is not None and len(g) else None
             print(f"{d}: greeks {'NONE (charm and greek filters cannot trigger)' if greeks[d] is None else f'{len(greeks[d])} minutes'}")
+        missing = [d for d in days if greeks[d] is None or "charm" not in greeks[d]]
+        if missing and not a.allow_no_greeks:
+            print(f"no greeks (or no charm) under {root} for {', '.join(missing)}: the charm and greek candidates would "
+                  "just copy their base settings, so nothing was written. Check --root (usually "
+                  "data/schwab/gex_cloud/rec, after scripts/pull_from_vm.sh), or pass --allow-no-greeks.")
+            return 1
 
     out = Path(a.out) if a.out else ROOT / "reports" / "algo" / ("track-DEMO" if a.demo else "track")
     out.mkdir(parents=True, exist_ok=True)

@@ -50,3 +50,15 @@ def test_track_demo(tmp_path):
     f = (tmp_path / "track_2026-12-17.csv").read_text()
     for sec in ("SUMMARY", "SCORECARD", "DAY 2026-12-17", "DAILY PnL", "TRADES 2026-12-17"):
         assert sec in f
+
+
+def test_track_refuses_days_without_greeks(tmp_path, monkeypatch):
+    p = Path(__file__).resolve().parents[1] / "scripts" / "algo_track.py"
+    spec = importlib.util.spec_from_file_location("algo_track_script2", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    bars = am.synthetic_day("2026-12-16")
+    monkeypatch.setattr(mod.am, "load_bars", lambda *a, **k: bars)
+    monkeypatch.setattr(mod.am, "load_greeks", lambda *a, **k: pd.DataFrame())
+    assert mod.main(["--day", "2026-12-16", "--out", str(tmp_path)]) == 1
+    assert not (tmp_path / "ledger.csv").exists()

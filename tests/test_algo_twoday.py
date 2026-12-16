@@ -57,3 +57,4 @@ def test_script_demo_writes_three_files(tmp_path):
     names = sorted(p.name for p in tmp_path.iterdir())
     assert len(names) == 3 and any(n.endswith(".html") for n in names)
     assert "<svg" in next(tmp_path.glob("*.html")).read_text()
+

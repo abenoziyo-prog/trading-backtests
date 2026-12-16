@@ -113,7 +113,8 @@ def main(argv=None) -> int:
                   "D2": am.Model("pullback", lens=(5, 13, 34), side="both", level="mid", tp_sd=3.0, stop="vwap", exit="none"),
                   "D3": am.Model("pullback", lens=(5, 10, 20), side="both", level="mid", tp_sd=3.0, stop="pts:10", exit="none"),
                   "D4": am.Model("stack_vwap", lens=(9, 21, 50), exit="bull_stack"),
-                  "D5": am.Model("regime_cross", lens=(5, 13, 34), exit="fast_mid", tp_sd=3.0)}
+                  "D5": am.Model("regime_cross", lens=(5, 13, 34), exit="fast_mid", tp_sd=3.0),
+                  "D6": am.Model("orb_vwap", k=600.0)}          # never trades (a 600-minute range): a model with no trades
     else:
         root = Path(a.root) if Path(a.root).is_absolute() else ROOT / a.root
         arch = Path(a.archive) if Path(a.archive).is_absolute() else ROOT / a.archive
@@ -140,10 +141,12 @@ def main(argv=None) -> int:
     eq = tw.equity(runs, ids + ["SHORT_HOLD"], costs)
     stats = tw.equity_stats(eq, ids + ["SHORT_HOLD"])
     # one row per distinct trade list (many settings take the very same trades)
-    keys = {}
-    for i in ids:
-        keys[i] = "|".join(f"{r['trades'].loc[r['trades'].model_id == i, ['side', 'entry_t', 'exit_t']].astype(str).agg(''.join, axis=1).str.cat()}"
-                           for r in runs.values() if len(r["trades"]))
+    keys = {i: [] for i in ids}
+    for r in runs.values():
+        t = r["trades"]
+        for row in (t.itertuples() if len(t) else []):
+            keys[row.model_id].append(f"{row.side}{row.entry_t}{row.exit_t}")
+    keys = {i: "|".join(v) for i, v in keys.items()}
     stats["trade_list"] = stats.model_id.map(keys).fillna("benchmark")
     dist = stats.drop_duplicates("trade_list").reset_index(drop=True)
     desc = {i: am.describe(m) for i, m in models.items()}

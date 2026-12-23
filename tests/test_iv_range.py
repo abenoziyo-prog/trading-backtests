@@ -60,7 +60,7 @@ def test_fade_stop_checked_first_and_no_entry_before_window():
     tr = ivr.fade_day(g, 10.0, ivr.Params(k=1.0, stop=0.5, target="open", first_entry="09:35"), pd.Timestamp("2026-06-01"))
     assert len(tr) == 1 and tr[0].why == "stop"
     assert tr[0].t_in.strftime("%H:%M") == "09:41"
-    assert tr[0].px_out == pytest.approx(116.0)
+    assert tr[0].px_out == pytest.approx(117.0)  # bar opened through the 116 stop
 
 
 def test_fade_flat_at_close():
@@ -70,3 +70,32 @@ def test_fade_flat_at_close():
                       pd.Timestamp("2026-06-01"))
     assert len(tr) == 1 and tr[0].side == 1 and tr[0].why == "time"
     assert tr[0].t_out.strftime("%H:%M") == "15:55"
+
+
+def test_breakout_long_holds_to_flat_and_fills_next_bar():
+    px = [100] * 10 + [111, 112, 115] + [118] * 400   # close beyond 110 at 09:40 -> long at 09:41 open
+    g = _day(px)
+    tr = ivr.breakout_day(g, 10.0, ivr.BreakoutParams(k=1.0, stop=0.5, ext=0.0), pd.Timestamp("2026-06-01"))
+    assert len(tr) == 1 and tr[0].side == 1 and tr[0].px_in == 112
+    assert tr[0].why == "time" and tr[0].px_out == 118
+
+
+def test_breakout_stop_gap_fills_at_open():
+    px = [100] * 10 + [111, 112, 100] + [100] * 400   # long 112, stop 107; next bar opens 100 -> filled 100
+    g = _day(px)
+    tr = ivr.breakout_day(g, 10.0, ivr.BreakoutParams(k=1.0, stop=0.5), pd.Timestamp("2026-06-01"))
+    assert tr[0].why == "stop" and tr[0].px_out == 100
+
+
+def test_target_rule_goes_with_move_and_takes_band():
+    px = [100] * 30 + [104] + [105, 107, 110, 111] + [111] * 400   # 09:59 close 100? -> set move before 10:00
+    px[29] = 104                                                   # 09:59 close 104 = +0.4 sigma
+    g = _day(px)
+    tr = ivr.target_day(g, 10.0, ivr.TargetParams(entry="10:00", m=0.25, k=1.0, stop=0.5), pd.Timestamp("2026-06-01"))
+    assert len(tr) == 1 and tr[0].side == 1 and tr[0].px_in == 104
+    assert tr[0].why == "target" and tr[0].px_out == 110
+
+
+def test_target_rule_skips_small_move():
+    g = _day([100] * 30 + [101] * 400)
+    assert ivr.target_day(g, 10.0, ivr.TargetParams(m=0.25), pd.Timestamp("2026-06-01")) == []

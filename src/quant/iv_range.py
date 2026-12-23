@@ -142,6 +142,16 @@ def daily_sigma(anchor: float, iv_pct: float, days: float = 1.0) -> float:
     return anchor * iv_pct / 100.0 * np.sqrt(days / 252.0)
 
 
+def _arrays(g: pd.DataFrame):
+    """Index, HH:MM strings and OHLC arrays of a session, computed once per frame (grids call rules many times)."""
+    a = g.attrs.get("_arr")
+    if a is None:
+        a = (g.index, np.asarray(g.index.strftime("%H:%M")),
+             *(g[x].to_numpy() for x in ("open", "high", "low", "close")))
+        g.attrs["_arr"] = a
+    return a
+
+
 # ------------------------------------------------------------------------------------------------- the fade test
 @dataclass(frozen=True)
 class Params:
@@ -174,9 +184,7 @@ def fade_day(g: pd.DataFrame, sigma: float, p: Params, day: pd.Timestamp) -> lis
     """At most one short at the upper edge and one long at the lower edge per day, each on its first touch."""
     anchor = float(g["open"].iloc[0])
     up, dn = anchor + p.k * sigma, anchor - p.k * sigma
-    t = g.index
-    tod = t.strftime("%H:%M")
-    o, h, l, c = (g[x].to_numpy() for x in ("open", "high", "low", "close"))
+    t, tod, o, h, l, c = _arrays(g)
     trades: list[Trade] = []
     for side, edge in ((-1, up), (1, dn)):
         hit = np.where((h >= edge) if side < 0 else (l <= edge))[0]
@@ -189,33 +197,21 @@ def fade_day(g: pd.DataFrame, sigma: float, p: Params, day: pd.Timestamp) -> lis
         dist = abs(px - anchor)
         tgt_off = {"open": dist, "half": dist / 2, "1to1": p.stop * sigma}[p.target]
         tgt = px + side * tgt_off
-        out = None
-        for j in range(i, len(g)):
-            if tod[j] >= p.flat:
-                out = (t[j], o[j], "time")
-                break
-            hit_stop = (l[j] <= stop) if side > 0 else (h[j] >= stop)
-            hit_tgt = (h[j] >= tgt) if side > 0 else (l[j] <= tgt)
-            if hit_stop:
-                out = (t[j], stop, "stop")
-                break
-            if hit_tgt and tgt_off > 0:
-                out = (t[j], tgt, "target")
-                break
-        if out is None:
-            out = (t[-1], c[-1], "time")
+        out = _walk(t, tod, o, h, l, c, i, side, stop, tgt if tgt_off > 0 else None, p.flat)
         trades.append(Trade(day, side, t[i], px, out[0], out[1], out[2], sigma))
     return trades
 
 
-def run(days: dict[pd.Timestamp, pd.DataFrame], iv: pd.DataFrame, when: str, p: Params) -> pd.DataFrame:
+def run(days: dict[pd.Timestamp, pd.DataFrame], iv: pd.DataFrame, when: str, p, rule=None) -> pd.DataFrame:
+    """Run one rule over many sessions. `rule(g, sigma, p, day)` -> trades; default = the fade."""
+    rule = rule or fade_day
     rows = []
     for day, g in days.items():
         v = iv_for_day(iv, day, when)
         if not np.isfinite(v):
             continue
         sig = daily_sigma(float(g["open"].iloc[0]), v)
-        rows += [vars(x) for x in fade_day(g, sig, p, day)]
+        rows += [vars(x) for x in rule(g, sig, p, day)]
     tr = pd.DataFrame(rows)
     if len(tr):
         tr["net"] = tr.pts - p.cost_pts
@@ -262,3 +258,92 @@ def calibration(days: dict[pd.Timestamp, pd.DataFrame], iv: pd.DataFrame, when: 
                 row[f"t{name}{k}"], row[f"b{name}{k}"], row[f"x{name}{k}"] = touched, back, beyond
         out.append(row)
     return pd.DataFrame(out).set_index("day")
+
+
+# ------------------------------------------------------------------------------------- breakout and band-as-target
+def _walk(t, tod, o, h, l, c, i: int, side: int, stop: float, tgt: float | None, flat: str):
+    """Exit of a position opened at bar i's open: stop first, then target (None = no target), flat at `flat`."""
+    for j in range(i, len(t)):
+        if tod[j] >= flat:
+            return t[j], o[j], "time"
+        if (l[j] <= stop) if side > 0 else (h[j] >= stop):
+            return t[j], (min(stop, o[j]) if side > 0 else max(stop, o[j])), "stop"   # a gap through fills worse
+        if tgt is not None and ((h[j] >= tgt) if side > 0 else (l[j] <= tgt)):
+            return t[j], tgt, "target"
+    return t[-1], c[-1], "time"
+
+
+@dataclass(frozen=True)
+class BreakoutParams:
+    """Trade WITH the first close beyond open +/- k sigma (one long and one short per day at most, first wins
+    if `one_per_day`). Stop `stop` sigma back from the fill; target `ext` sigma beyond the fill (0 = hold to flat)."""
+    k: float = 1.0
+    stop: float = 0.5
+    ext: float = 0.0
+    confirm: str = "close"     # "close" = a bar must close beyond the edge; "touch" = high/low reaching it is enough
+    one_per_day: bool = True
+    first_entry: str = "09:35"
+    last_entry: str = "15:00"
+    flat: str = "15:55"
+    cost_pts: float = 0.5
+
+
+def breakout_day(g: pd.DataFrame, sigma: float, p: BreakoutParams, day: pd.Timestamp) -> list[Trade]:
+    anchor = float(g["open"].iloc[0])
+    t, tod, o, h, l, c = _arrays(g)
+    cands = []
+    for side in (1, -1):
+        edge = anchor + side * p.k * sigma
+        if p.confirm == "close":
+            m = (c > edge) if side > 0 else (c < edge)
+        else:
+            m = (h >= edge) if side > 0 else (l <= edge)
+        hit = [i for i in np.where(m)[0] if p.first_entry <= tod[i] < p.last_entry and i + 1 < len(g)]
+        if hit:
+            cands.append((hit[0], side))
+    cands.sort()
+    if p.one_per_day:
+        cands = cands[:1]
+    out = []
+    for i0, side in cands:
+        i = i0 + 1
+        px = o[i]
+        stop = px - side * p.stop * sigma
+        tgt = px + side * p.ext * sigma if p.ext > 0 else None
+        x = _walk(t, tod, o, h, l, c, i, side, stop, tgt, p.flat)
+        out.append(Trade(day, side, t[i], px, x[0], x[1], x[2], sigma))
+    return out
+
+
+@dataclass(frozen=True)
+class TargetParams:
+    """Band as the TARGET: at `entry` (e.g. 10:00) go with the move so far if |price - open| >= m sigma,
+    target the band edge open +/- k sigma on that side, stop `stop` sigma from the fill. Skip if the edge is
+    already reached or less than `min_room` sigma away."""
+    entry: str = "10:00"
+    m: float = 0.25
+    k: float = 1.0
+    stop: float = 0.5
+    min_room: float = 0.25
+    flat: str = "15:55"
+    cost_pts: float = 0.5
+
+
+def target_day(g: pd.DataFrame, sigma: float, p: TargetParams, day: pd.Timestamp) -> list[Trade]:
+    anchor = float(g["open"].iloc[0])
+    t, tod, o, h, l, c = _arrays(g)
+    idx = np.where(tod >= p.entry)[0]
+    if not len(idx) or idx[0] == 0:
+        return []
+    i = int(idx[0])                                     # decide on the previous bar's close, fill at this open
+    move = (c[i - 1] - anchor) / sigma
+    if abs(move) < p.m or move == 0:
+        return []
+    side = 1 if move > 0 else -1
+    px = o[i]
+    tgt = anchor + side * p.k * sigma
+    if side * (tgt - px) < p.min_room * sigma:
+        return []
+    stop = px - side * p.stop * sigma
+    x = _walk(t, tod, o, h, l, c, i, side, stop, tgt, p.flat)
+    return [Trade(day, side, t[i], px, x[0], x[1], x[2], sigma)]

@@ -39,6 +39,7 @@ BLOCK_MIN = 5                 # minutes per PnL block for the correlations
 CORR_THRESHOLD = 0.7          # models at or above this correlation with a leader join its cluster
 DD_FLOOR = 250.0              # $: drawdown floor in the PnL-per-drawdown ratio (a model that never dipped is not infinite)
 STACK_SIZES = (3, 5, 10)      # stacks of the best N leaders (plus all leaders)
+PINNED = "day search"         # source of models added by scripts/add_day_models.py: a rebuild never retires them
 PRIORITY = {"tracker candidate": 0, "level study: base": 1, "level study: level entry": 2,
             "level study: sizing": 3, "level study: entry filter": 4, "level study: exit": 5}
 
@@ -204,7 +205,8 @@ def cluster_table(lib: pd.DataFrame) -> pd.DataFrame:
 def merge_library(old: pd.DataFrame | None, new: pd.DataFrame, picked_through: str) -> pd.DataFrame:
     """The library file: models already in `old` keep their added / picked_through dates (their out-of-sample record
     started then); new models get `picked_through`. Every model's latest stats and cluster come from `new`; models
-    no longer profitable on the latest build stay listed with in_latest_build False."""
+    no longer profitable on the latest build stay listed with in_latest_build False, except the PINNED ones, which are
+    not in the pool and stay in the library as added (never as leaders; their clusters are numbered after the new ones)."""
     new = new.copy()
     new["in_latest_build"] = True
     if old is None or old.empty:
@@ -213,7 +215,10 @@ def merge_library(old: pd.DataFrame | None, new: pd.DataFrame, picked_through: s
     keep = old.set_index("library_id")
     new["picked_through"] = new.library_id.map(keep.picked_through).fillna(picked_through)
     gone = old[~old.library_id.isin(new.library_id)].copy()
-    gone["in_latest_build"] = False
+    gone["in_latest_build"] = gone["source"].eq(PINNED) if "source" in gone else False
+    pin = gone["in_latest_build"].astype(bool)
+    if pin.any():
+        gone.loc[pin, "cluster"] = np.arange(1, int(pin.sum()) + 1) + int(new.cluster.max())
     return pd.concat([new, gone], ignore_index=True)
 
 

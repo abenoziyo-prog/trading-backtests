@@ -65,4 +65,7 @@ The map picks up new code at its next start (next weekday 06:25, or `sudo system
 - Trial: $300 for 90 days. On day 91 without an upgrade Google stops the VM and deletes it after 30 days; with an
   upgrade e2-standard-2 costs about $49 a month. Decide by day 80.
 - The timer also fires on market holidays; the map then retries until 16:15 and writes nothing useful.
-- Disk: up to ~170 MB a day (estimate), so 50 GB lasts most of a year; nothing is deleted automatically.
+- Disk: up to ~170 MB a day for the map's own files plus ~110-220 MB a day for the research recorder
+  (`data/schwab/gex/rec/`, docs/LIVE_DATA.md; ES and NQ), all estimates: so 50 GB lasts roughly 4-6 months. Nothing is
+  deleted automatically; `python scripts/load_live_data.py --list` shows the real MB per day. `--no-record` in
+  GEX_ARGS turns the recorder off.

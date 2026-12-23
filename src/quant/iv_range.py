@@ -85,7 +85,7 @@ def fetch_dukascopy_day(day: pd.Timestamp, inst: str = "USA500IDXUSD", session=N
 
 
 def fetch_dukascopy(start: str, end: str, cache_dir: Path, inst: str = "USA500IDXUSD", workers: int = 4,
-                    log=print) -> pd.DataFrame:
+                    log=print, offline: bool = False) -> pd.DataFrame:
     """Weekday 1-min bars from start to end (inclusive), one cached parquet per UTC day; returns NY-time bars.
     Responses can take 15+ s each, so a few days download in parallel; reruns only fetch missing days."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -93,7 +93,7 @@ def fetch_dukascopy(start: str, end: str, cache_dir: Path, inst: str = "USA500ID
     cache_dir.mkdir(parents=True, exist_ok=True)
     days = list(pd.bdate_range(start, end))
     path = {d: cache_dir / f"{inst}_{d:%Y-%m-%d}.parquet" for d in days}
-    todo = [d for d in days if not path[d].exists()]
+    todo = [] if offline else [d for d in days if not path[d].exists()]   # offline = cached days only
 
     def one(day):
         try:

@@ -1,6 +1,7 @@
 """Paper trading engine: every kept model, live, with simulated fills. It never sends an order and never logs in anywhere.
 
     caffeinate -i python scripts/algo_paper.py --pull a_benoziyo@gex-map       # runs until stopped, session after session
+    python scripts/algo_paper.py --once --root data/schwab/gex/rec --page data/schwab/gex/live   # on the server (deploy/gcp/install_paper.sh)
     python scripts/algo_paper.py --status                                      # today's summary
     python scripts/algo_paper.py --demo                                        # SYNTHETIC data, a few steps
     python scripts/algo_paper.py --replay 2026-12-23 --out /tmp/paper          # a recorded day in 15-minute steps
@@ -12,7 +13,8 @@ One set of files per session in reports/paper/:
   <day>_trades.csv    one row per trade: entry, exit, size, net $, when the engine first saw it
   <day>_events.csv    every open and close in the order it was logged, only ever appended to
   <day>_summary.txt   totals: libraries, soft locks, combinations
-and ledger.csv, one row per model and session, written after the close.
+and ledger.csv, one row per model and session, written after the close. --page also writes the totals as paper.html, with
+a copy of the trades, to a folder that bots/map_server.py serves.
 """
 from __future__ import annotations
 
@@ -113,10 +115,14 @@ class Session:
             ev.to_csv(f, mode="a", header=not f.exists(), index=False)
         return len(ev)
 
-    def write(self, head: str, sets: dict, words: dict) -> str:
+    def write(self, head: str, sets: dict, words: dict, page: Path | None = None) -> str:
         b = self.book
         x = b.assign(entry_time=[pp.clock(i - 1) for i in b.entry_bar], exit_time=[pp.clock(i) if s != "open" else "" for i, s in zip(b.exit_bar, b.status)])
-        for f, text in ((self.f["trades.csv"], x.to_csv(index=False)), (self.f["summary.txt"], pp.summary(b, sets, COMBOS, head, words))):
+        files = [(self.f["trades.csv"], x.to_csv(index=False)), (self.f["summary.txt"], pp.summary(b, sets, COMBOS, head, words))]
+        if page is not None:
+            page.mkdir(parents=True, exist_ok=True)
+            files = [(page / "paper_trades.csv", files[0][1]), (page / "paper.html", pp.page(b, sets, COMBOS, head, words)), *files]
+        for f, text in files:
             tmp = f.with_name(f.name + ".tmp")
             tmp.write_text(text)
             tmp.replace(f)
@@ -142,6 +148,24 @@ def pull(host: str) -> str:
         return "the copy from the server took more than five minutes"
 
 
+def read_all(day: str, archive: Path, root: Path, tries: int = 3):
+    """Bars, greeks and levels. The recorder merges and removes its part files while we read: then try again."""
+    for i in range(tries):
+        try:
+            es, nq = read_bars(day, archive, root)
+            return es, nq, am.load_greeks(day, root), lv.frame(es, day, root)
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(2)
+
+
+def nothing_today(out: Path, now: pd.Timestamp) -> bool:
+    """For --once, which cron starts every five minutes: weekends, before 09:20, after 17:00, or the day is already closed."""
+    f, mins = out / "ledger.csv", now.hour * 60 + now.minute
+    return now.dayofweek > 4 or not 560 <= mins < 1020 or (f.exists() and f"{now:%Y-%m-%d}" in set(pd.read_csv(f, usecols=["day"]).day))
+
+
 def live(a, ex, sets, words, p) -> int:
     out, done = p(a.out), None
     print(f"paper engine started {pd.Timestamp.now(tz=am.NY):%Y-%m-%d %H:%M} New York; files in {out}", flush=True)
@@ -155,9 +179,8 @@ def live(a, ex, sets, words, p) -> int:
         final = mins >= 965
         try:
             err = pull(a.pull) if a.pull else ""
-            es, nq = read_bars(day, p(a.archive), p(a.root))
-            g = am.load_greeks(day, p(a.root))
-            x, known = cycle(ex, a.workers, day, es, nq, g if len(g) else None, lv.frame(es, day, p(a.root)))
+            es, nq, g, levels = read_all(day, p(a.archive), p(a.root))
+            x, known = cycle(ex, a.workers, day, es, nq, g if len(g) else None, levels)
             seen = pd.Timestamp.now(tz=am.NY)
             S = Session(day, out)
             n = S.step(x, known, seen) if max(known.values()) else 0
@@ -169,7 +192,7 @@ def live(a, ex, sets, words, p) -> int:
                 note = "" if final or max(gap.values()) <= 6 else f"  WARNING: bars are {max(gap.values())} minutes behind"
                 greeks = f"greeks to {g.index[-1]:%H:%M}" if len(g) else "no greeks today, so greek sizing and filters are off"
                 head = f"Paper session {day}, {'final' if final else f'at {seen:%H:%M}'} New York. ES bars to {pp.clock(known['ES'] - 1)}, NQ to {pp.clock(known['NQ'] - 1)}, {greeks}.{note}{'  Last copy failed: ' + err if err else ''}"
-                S.write(head, sets, words)
+                S.write(head, sets, words, p(a.page) if a.page else None)
                 if final:
                     S.ledger(out)
                 print(f"{seen:%H:%M:%S} {n} events, {int((S.book.status == 'open').sum())} open, {len(S.book)} trades, cycle {time.time() - t0:.0f}s {greeks}{note} {err}", flush=True)
@@ -177,6 +200,8 @@ def live(a, ex, sets, words, p) -> int:
                 print(f"{seen:%H:%M:%S} no bars for {day} yet {err}", flush=True)
             if final:
                 done = day
+            if done == day and a.once or a.once and mins >= 1020:
+                return 0
         except Exception:                                          # keep the engine alive; the next minute tries again
             print(f"{now:%H:%M:%S} cycle failed\n{traceback.format_exc()}", flush=True)
         time.sleep(max(2.0, 60 - (time.time() - t0)))
@@ -224,6 +249,8 @@ def main(argv=None) -> int:
     ap.add_argument("--library", default="reports/algo/library/library.csv")
     ap.add_argument("--out", default="reports/paper")
     ap.add_argument("--workers", type=int, default=min(3, os.cpu_count() or 1))
+    ap.add_argument("--once", action="store_true", help="stop after today's session; do nothing when there is none to follow")
+    ap.add_argument("--page", help="folder for paper.html and paper_trades.csv")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--replay", help="recorded day")
     ap.add_argument("--step", type=int, default=15)
@@ -237,6 +264,8 @@ def main(argv=None) -> int:
     if a.status:
         f = sorted(p(a.out).glob("*_summary.txt"))
         print(f[-1].read_text() if f else "no session yet")
+        return 0
+    if a.once and nothing_today(p(a.out), pd.Timestamp.now(tz=am.NY)):
         return 0
     library = str(p(a.library))
     es, nq, sets, words = load_models(library)

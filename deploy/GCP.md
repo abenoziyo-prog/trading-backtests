@@ -66,3 +66,14 @@ The map picks up new code at its next start (next weekday 06:25, or `sudo system
   upgrade e2-standard-2 costs about $49 a month. Decide by day 80.
 - The timer also fires on market holidays; the map then retries until 16:15 and writes nothing useful.
 - Disk: up to ~170 MB a day (estimate), so 50 GB lasts most of a year; nothing is deleted automatically.
+
+## Paper trading engine
+
+`deploy/gcp/install_paper.sh` installs `scripts/algo_paper.py` in its own checkout, `~/paper-engine`. cron starts it on weekdays
+before the open; it reads the recorder's files, simulates every kept model and stops after the close. No order code, no Schwab access.
+
+- Totals: `http://gex-map:8080/paper.html` (any device on your Tailscale network).
+- Logs: `~/paper-engine/reports/paper/` on the server; `scripts/pull_from_vm.sh` copies them to `reports/paper/` on the Mac.
+- Install or update, from the Mac: `ssh <user>@gex-map 'bash -s' < deploy/gcp/install_paper.sh`. A running engine takes new code at its next start.
+- ES library: `scp reports/algo/library/library.csv <user>@gex-map:paper-engine/reports/algo/library/`.
+- Stop it: `crontab -e` on the server, remove the `algo_paper.py` line, then `pkill -f algo_paper.py`.

@@ -26,7 +26,7 @@ CLOCK = {"NQ-VWAP-TIMED-A", "NQ-VWAP-TIMED-B", "NQ-VWAP-JOIN1000", "NQ-VWAP-TURN
 
 
 def test_soft_lock_nq_models_and_the_first_five_are_in_the_library():
-    assert set(VWAP) == {"NQ-VWAP-MEANREV", "NQ-VWAP-1030", "NQ-VWAP-BANDTREND", "NQ-VWAP-FADE1000", "NQ-VWAP-SHORT1015"} | CLOCK
+    assert set(VWAP) == {"NQ-VWAP-MEANREV", "NQ-VWAP-1030", "NQ-VWAP-BANDTREND", "NQ-VWAP-FADE1000", "NQ-VWAP-SHORT1015", "NQ-VWAP-STRENGTH-3R", "NQ-VWAP-DIP-1SD", "NQ-VWAP-PULLBACK", "NQ-VWAP-STRENGTH-CLOSE"} | CLOCK
     ids = set(vl.load().library_id)
     for k in set(VWAP) - CLOCK:
         kind, r, side = VWAP[k]["model"]
@@ -79,5 +79,5 @@ def test_tracker_follows_nq_from_the_recorder(tmp_path, monkeypatch):
     day = b.index[-1].strftime("%Y-%m-%d")
     t.main(["--day", day, "--archive", str(arch), "--root", str(tmp_path / "none"), "--out", str(tmp_path / "out"), "--library"])
     led = pd.read_csv(tmp_path / "out" / sl.NAME / "ledger.csv")
-    assert set(led.model_id) == {"B01942|E07", *VWAP}
+    assert set(led.model_id) == {"B01942|E07", "B03202", "B03202|S07", *VWAP}      # no greeks: no row for the flip-sized one
     assert len(pd.read_csv(tmp_path / "out" / "vwap_library_ledger.csv")) == 5

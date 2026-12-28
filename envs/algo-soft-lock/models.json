@@ -70,6 +70,54 @@
       "engine": "vwap",
       "settings": {"kind": "asym", "side": "both",
                    "spec": {"at": 30, "style": "turn", "way": "fade", "path": ["swing", false, true, "vwap half", "low30"], "days": ["both", "any", "any", "wide", "any"]}}
+    },
+    "NQ-VWAP-STRENGTH-3R": {
+      "copied_from": "all-models run 2026-12-14..2026-12-24 (PR 72), row 2, NQ library V-01d8cea1: buys more than 1 SD above VWAP, target 3x the risk",
+      "in_sample_through": "2026-12-24",
+      "engine": "vwap",
+      "settings": {"kind": "band", "side": "long", "spec": {"ema": "5m", "family": "ride", "level": 1.0, "stop": 2.0, "target": "r3"}}
+    },
+    "NQ-VWAP-DIP-1SD": {
+      "copied_from": "all-models run 2026-12-14..2026-12-24 (PR 72), row 2, NQ library V-a0f2d0f9: buys a pullback to the 1 SD band",
+      "in_sample_through": "2026-12-24",
+      "engine": "vwap",
+      "settings": {"kind": "band", "side": "long",
+                   "spec": {"ema": "5m", "family": "pullback", "level": 1.0, "size": 0.1, "target": "r2", "trigger": "high", "vol": "rising"}}
+    },
+    "NQ-VWAP-PULLBACK": {
+      "copied_from": "all-models run 2026-12-14..2026-12-24 (PR 72), row 2, NQ library V-a5236707: pullback to VWAP with the trend, 09:45 to 11:30, held to the close",
+      "in_sample_through": "2026-12-24",
+      "engine": "vwap",
+      "settings": {"kind": "band", "side": "both",
+                   "spec": {"ema": "1m", "family": "pullback", "size": 0.1, "stop": 0.25, "target": "close", "trigger": "ema9", "window": "09:45-11:30"}}
+    },
+    "NQ-VWAP-STRENGTH-CLOSE": {
+      "copied_from": "all-models run 2026-12-14..2026-12-24 (PR 72), row 5, NQ library V-89475c29: buys more than 1 SD above VWAP, held to the close",
+      "in_sample_through": "2026-12-24",
+      "engine": "vwap",
+      "settings": {"kind": "band", "side": "long", "spec": {"ema": "5m", "family": "ride", "level": 1.0, "stop": 2.0, "target": "close"}}
+    },
+    "B03202": {
+      "copied_from": "all-models run 2026-12-14..2026-12-24 (PR 72), row 5, tracker base model at one contract",
+      "in_sample_through": "2026-12-24",
+      "settings": {"family": "stack_vwap", "tf": 1, "ma": "wma", "lens": [5, 13, 34], "side": "both", "exit": "bull_stack",
+                   "stop": "pts:6", "reentry": true}
+    },
+    "B03202|S01": {
+      "copied_from": "sizing check 2026-12-02..2026-12-24 (PR 73): B03202, 2 contracts on the trade's side of the gamma flip",
+      "in_sample_through": "2026-12-24",
+      "settings": {"family": "stack_vwap", "tf": 1, "ma": "wma", "lens": [5, 13, 34], "side": "both", "exit": "bull_stack",
+                   "stop": "pts:6", "reentry": true, "lsize": "flip:with"}
+    },
+    "B03202|S07": {
+      "copied_from": "sizing check 2026-12-02..2026-12-24 (PR 73): B03202, 2 contracts for entries 09:30 to 11:30",
+      "in_sample_through": "2026-12-24",
+      "settings": {"family": "stack_vwap", "tf": 1, "ma": "wma", "lens": [5, 13, 34], "side": "both", "exit": "bull_stack",
+                   "stop": "pts:6", "reentry": true, "lsize": "tod:0930-1130"}
     }
+  },
+  "groups": {
+    "ROW2": ["NQ-VWAP-STRENGTH-3R", "NQ-VWAP-DIP-1SD", "NQ-VWAP-PULLBACK"],
+    "ROW5": ["NQ-VWAP-STRENGTH-CLOSE", "B03202"]
   }
 }

@@ -8,6 +8,7 @@ Ranking: net $ after costs / largest drawdown (at least $1,000 per contract), wi
 Drawdown is on closed trades in time order, so it leaves out open losses. The models were chosen partly on these days:
 HOLD OUT picks the ten best on the first half of the sessions and scores them on the second half, FRESH counts only
 trades on days a model was not picked on (after its picked_through day, and before 2026-12-14 for ES models).
+--only "A + B, C" runs just those models and prints and saves their equity curves on closed trades (curves.csv).
 Writes singles.csv, combos.csv and trades.csv.gz to --out (default reports/algo/all_models).
 """
 from __future__ import annotations
@@ -192,6 +193,21 @@ def recheck(t: pd.DataFrame, a, nlib: pd.DataFrame, soft: dict, fresh: dict, wor
     return 0
 
 
+def curves(t: pd.DataFrame, picks: list, out: Path) -> None:
+    """curves.csv: $ booked per minute for every pick; also printed, one line a session: minute after 09:30, $."""
+    rows = []
+    for c in picks:
+        x, name = t[t.model.isin(c)], " + ".join(c)
+        k = table(x.assign(model=name))
+        print(f"\n#{name}|" + (f"trades {k.trades.iloc[0]}|net {k.net.iloc[0]:.0f}|dd {k.dd.iloc[0]:.0f}" if len(k) else "no trades"))
+        s = x.groupby(["day", "minute"]).usd.sum()
+        for d, g in s.groupby(level=0):
+            print(f"{d[5:]} " + " ".join(f"{i + 1},{u:.0f}" for (_, i), u in g.items()))
+        rows.append(s.rename("usd").reset_index().assign(pick=name))
+    out.mkdir(parents=True, exist_ok=True)
+    pd.concat(rows, ignore_index=True).to_csv(out / "curves.csv", index=False)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", default="2026-12-14")
@@ -203,6 +219,7 @@ def main(argv=None) -> int:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", default="reports/algo/all_models")
     ap.add_argument("--trades", help="trades.csv.gz of an earlier run that starts before --since: rank its trades from --since and show the days before as a check")
+    ap.add_argument("--only", help='models to run, "A + B, C": combinations joined by +, separated by commas')
     ap.add_argument("--demo", action="store_true")
     a = ap.parse_args(argv)
     p = lambda x: Path(x) if Path(x).is_absolute() else ROOT / x
@@ -217,6 +234,14 @@ def main(argv=None) -> int:
     words = {k: f"ES {am.describe(x)}" for k, x in es.items()}
     nlib = vl.load()
     spec = {x.library_id: vl.from_spec(x.spec) for x in nlib.itertuples()} | {k: e["model"] for k, e in soft.items() if e["engine"] == "vwap"}
+    only = [tuple(i.strip() for i in c.split("+")) for c in a.only.split(",")] if a.only else []
+    if only:
+        want = {i for c in only for i in c}
+        if want - set(es) - set(spec):
+            print("unknown models:", ", ".join(sorted(want - set(es) - set(spec))))
+            return 1
+        es, spec = {k: x for k, x in es.items() if k in want}, {k: x for k, x in spec.items() if k in want}
+        words = {k: w for k, w in words.items() if k in want}
     words.update({k: f"NQ {vl.words(*x)}" for k, x in spec.items()})
     peak = {k: 2 for k, w in words.items() if "trade 2 contracts" in w}
     fresh.update(dict(zip(nlib.library_id, nlib.picked_through.astype(str))))
@@ -257,6 +282,9 @@ def main(argv=None) -> int:
     t = pd.concat([x for x in parts + new if len(x)], ignore_index=True)
     all_days = sorted(set(days) | set(R.day))
     print(f"\n{len(es):,} ES models ({n_lib:,} library) on {len(days)} sessions, {len(spec):,} NQ models on {len(R.day)} whole sessions; {len(t):,} trades")
+    if only:
+        curves(t, only, p(a.out))
+        return 0
     k = table(t)
     print(f"traded {len(k):,}, made money {int((k.net > 0).sum()):,}, median ${k.net.median():,.0f}")
 

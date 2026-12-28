@@ -24,6 +24,10 @@ from quant.live import vwap_retest as v  # noqa: E402
 from quant.live import vwap_timed as t  # noqa: E402
 
 _X = None
+BEST = {                                                      # found by the search over both periods, with their own exits
+    "10:00 join, 15-min swing stop": (0, "now", "join", ("both", ">=1", "any", "wide", "stretching"), ("swing", False, False, "1.1R half", "atr")),
+    "10:30 fade after a turn": (30, "turn", "fade", ("both", "any", "any", "wide", "any"), ("swing", False, True, "vwap half", "low30")),
+}
 ANY = ("both", "any", "any", "any", "any")
 ENTRIES = {                                                   # our entries, with the new exits
     "every day, 10:00": (0, "now", "fade", ANY), "every day, 10:15": (15, "now", "fade", ANY), "every day, 10:30": (30, "now", "fade", ANY),
@@ -136,6 +140,7 @@ def report(days, end: str, out: Path, procs: int = 4):
 
     W0 = a.AS_WRITTEN
     block("as written: our entries with the exits of the text", [(n, S.one(*e, W0)) for n, e in ENTRIES.items()] + [("model A, its own exits", own_exits(X))])
+    block("best in both periods: the leads", [(n, S.one(*e)) for n, e in BEST.items()])
     ch = [("as written", W0)] + [(f"1R = {s}", (s, *W0[1:])) for s in a.STOPS if s != W0[0]] + [("no time stop", (W0[0], False, *W0[2:])), ("no soft exit", (*W0[:2], False, *W0[3:]))]
     ch += [(f, (*W0[:3], f, W0[4])) for f in a.FIRST[1:]] + [(f"trail {q}", (*W0[:4], q)) for q in a.TRAIL[1:]]
     for n in ("every day, 10:00", "model A entry"):

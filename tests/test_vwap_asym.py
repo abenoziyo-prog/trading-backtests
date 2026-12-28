@@ -18,7 +18,7 @@ def slow(M, q, at, way, path):
     d = {"band": e - (V[T] - max(2, (V[T] - C[T]) / sd + .5) * sd) if way == "fade" else e - V[T], "swing": e - L[max(T - 14, 0):T + 1].min() + .25,
          "or0.25": .25 * OR, "or0.5": .5 * OR, "12pt": 12, "25pt": 25, "40pt": 40}[s]
     d = max(d, 5.0)
-    stop, best, sc, bad, l1, five = e - d, e, False, 0, None, None
+    stop, best, sc, bad, l1 = e - d, e, False, 0, None
     rng = lambda j: np.mean([H[max(k - 4, 0):k + 1].max() - L[max(k - 4, 0):k + 1].min() for k in range(max(j - 29, 0), j + 1)])
     for j in range(T + 1, N):
         if L[j] <= stop:

@@ -112,9 +112,10 @@ def score(net, dd, k):
     return net / np.maximum(np.abs(dd), FLOOR * k)
 
 
-def combine(P: np.ndarray, top: int = 150, corr: float = .5, most: int = 4, beam: int = 400) -> list[tuple[float, tuple]]:
+def combine(P: np.ndarray, top: int = 150, corr: float = .5, most: int = 4, beam: int = 400, size: np.ndarray | None = None) -> list[tuple[float, tuple]]:
     """[(score, members)]: beam search over sets of 2 to `most` columns whose pairwise correlation stays under `corr`."""
-    s = score(P.sum(0), drawdown(P), 1)
+    size = np.ones(P.shape[1]) if size is None else size
+    s = score(P.sum(0), drawdown(P), size)
     use = np.argsort(-s, kind="stable")[:top]
     Q = P[:, use]
     Z = Q - Q.mean(0)
@@ -126,18 +127,20 @@ def combine(P: np.ndarray, top: int = 150, corr: float = .5, most: int = 4, beam
         if not sets:
             break
         x = np.array(sets)
-        sc = np.concatenate([score(X.sum(0), drawdown(X), k) for a in range(0, len(x), 4000) for X in [Q[:, x[a:a + 4000]].sum(2)]])
+        sc = np.concatenate([score(X.sum(0), drawdown(X), size[use][x[a:a + 4000]].sum(1)) for a in range(0, len(x), 4000) for X in [Q[:, x[a:a + 4000]].sum(2)]])
         o = np.argsort(-sc, kind="stable")[:beam]
         front = [sets[i] for i in o]
         best += [(float(sc[i]), tuple(int(use[j]) for j in sets[i])) for i in o]
     return sorted(best, key=lambda q: -q[0])
 
 
-def choose(t: pd.DataFrame, days: list, min_trades: int, n: int = 10, alike: float = .8) -> tuple[pd.DataFrame, list]:
-    """The best n of all singles and combinations, skipping one that moves almost like a better one."""
+def choose(t: pd.DataFrame, days: list, min_trades: int, n: int = 10, alike: float = .8, peak: dict | None = None) -> tuple[pd.DataFrame, list]:
+    """The best n of all singles and combinations. Skipped: one that moves almost like a better one, and one that uses
+    a model a better one already uses. `peak`: most contracts a model holds at once (1 when not given)."""
+    peak = peak or {}
     k = table(t)
     k = k[(k.trades >= min_trades / 2) & (k.net > 0)]              # a member of a combination may trade half as often
-    k = k.assign(score=score(k.net, k.dd, 1)).sort_values("score", ascending=False, kind="stable")
+    k = k.assign(score=score(k.net, k.dd, np.array([peak.get(i, 1) for i in k.index]))).sort_values("score", ascending=False, kind="stable")
     ids = list(k.index)
     if not ids:
         return k, []
@@ -145,13 +148,14 @@ def choose(t: pd.DataFrame, days: list, min_trades: int, n: int = 10, alike: flo
     _, first = np.unique(P.round(2), axis=1, return_index=True)          # same trades, same results: keep one
     keep = np.sort(first)
     ids, P, k = [ids[i] for i in keep], P[:, keep], k.iloc[keep]
-    pool = [(s, (i,)) for i, s in enumerate(k.score) if k.trades.iloc[i] >= min_trades] + combine(P)
-    out, seen = [], []
+    pool = [(s, (i,)) for i, s in enumerate(k.score) if k.trades.iloc[i] >= min_trades] + combine(P, size=np.array([peak.get(i, 1) for i in ids]))
+    out, seen, used = [], [], set()
     for s, c in sorted(pool, key=lambda q: -q[0]):
         z = P[:, list(c)].sum(1)
         z = (z - z.mean()) / max(np.linalg.norm(z - z.mean()), 1e-9)
-        if all(z @ y < alike for y in seen):
+        if not used & set(c) and all(z @ y < alike for y in seen):
             seen.append(z)
+            used |= set(c)
             out.append(tuple(ids[i] for i in c))
         if len(out) == n:
             break
@@ -165,8 +169,27 @@ def show(t: pd.DataFrame, picks: list, fresh_from: dict, words: dict) -> pd.Data
         r = table(x.assign(model="+".join(c))).iloc[0].to_dict() if len(x) else {}
         es = np.array([w.startswith("ES") for w in x.model.map(words)], bool)
         f = x[(x.day > x.model.map(fresh_from)) | (es & (x.day < ES_PICKED))]
-        rows.append({"model": " + ".join(c), "contracts": len(c), **r, "fresh_trades": len(f), "fresh_net": f.usd.sum(), "rules": " || ".join(words[i] for i in c)})
+        rows.append({"model": " + ".join(c), "contracts": sum(2 if "trade 2 contracts" in words[i] else 1 for i in c), **r, "fresh_trades": len(f), "fresh_net": f.usd.sum(), "rules": " || ".join(words[i] for i in c)})
     return pd.DataFrame(rows)
+
+
+def recheck(t: pd.DataFrame, a, nlib: pd.DataFrame, soft: dict, fresh: dict, words: dict, peak: dict) -> int:
+    t = t[t.day <= a.until]
+    days = sorted(t.day.unique())
+    now, old = [d for d in days if d >= a.since], [d for d in days if d < a.since]
+    k, picks = choose(t[t.day.isin(now)], now, a.min_trades, peak=peak)
+    big = k[k.trades >= a.min_trades]
+    for title, c in ((f"TOP 10, singles and combinations, {now[0]} to {now[-1]}", picks), ("BEST SINGLES", [(i,) for i in big.head(10).index]), ("SOFT LOCKS", [(i,) for i in soft])):
+        r, b = show(t[t.day.isin(now)], c, fresh, words), show(t[t.day.isin(old)], c, fresh, words)
+        for q in ("trades", "win", "net", "pf", "dd"):
+            r[f"before_{q}"] = b[q] if q in b else np.nan
+        r["nq_18m"] = [sum(nlib.net_18m.get(i, 0.0) for i in x) for x in c]
+        print(f"\n{title}; before = {old[0] if old else '-'} to {old[-1] if old else '-'}; nq_18m = library result of the NQ members")
+        print(r.drop(columns=["rules", "days_traded"]).round(2).to_string(index=False))
+        if title != "SOFT LOCKS":
+            print("\n".join(f"  {i + 1}. {w}" for i, w in enumerate(r.rules)))
+        r.to_csv((Path(a.out) if Path(a.out).is_absolute() else ROOT / a.out) / f"{title.split(',')[0].replace(' ', '_').lower()}.csv", index=False)
+    return 0
 
 
 def main(argv=None) -> int:
@@ -179,10 +202,11 @@ def main(argv=None) -> int:
     ap.add_argument("--min-trades", type=int, default=10)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", default="reports/algo/all_models")
+    ap.add_argument("--trades", help="trades.csv.gz of an earlier run that starts before --since: rank its trades from --since and show the days before as a check")
     ap.add_argument("--demo", action="store_true")
     a = ap.parse_args(argv)
     p = lambda x: Path(x) if Path(x).is_absolute() else ROOT / x
-    es, fresh, words = {}, {}, {}
+    es, fresh = {}, {}
     if p(a.library).exists():
         lib, es = ml.load_library(p(a.library))
         fresh.update(dict(zip(lib.library_id, lib.picked_through.astype(str))))
@@ -190,6 +214,16 @@ def main(argv=None) -> int:
     es.update({k: x[2] for k, x in at.candidates().items()})
     soft = sl.load()
     es.update({k: e["model"] for k, e in soft.items() if e["engine"] == "algo"})
+    words = {k: f"ES {am.describe(x)}" for k, x in es.items()}
+    nlib = vl.load()
+    spec = {x.library_id: vl.from_spec(x.spec) for x in nlib.itertuples()} | {k: e["model"] for k, e in soft.items() if e["engine"] == "vwap"}
+    words.update({k: f"NQ {vl.words(*x)}" for k, x in spec.items()})
+    peak = {k: 2 for k, w in words.items() if "trade 2 contracts" in w}
+    fresh.update(dict(zip(nlib.library_id, nlib.picked_through.astype(str))))
+    fresh.update({k: "2026-12-15" for k in at.candidates()} | {k: e["in_sample_through"] for k, e in soft.items()})
+    pd.set_option("display.width", 300, "display.max_columns", 40, "display.max_colwidth", 400)
+    if a.trades:                                          # rank the trades of an earlier, longer run; its days before --since are a check
+        return recheck(pd.read_csv(p(a.trades)), a, nlib.set_index("library_id"), soft, fresh, words, peak)
     if a.demo:
         days = ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"]
         bars, g = tw.synthetic_runs(tuple(days))
@@ -213,15 +247,9 @@ def main(argv=None) -> int:
         nb = raw["NQ"][["open", "high", "low", "close", "volume"]].astype(float)
         nb.index = nb.index + pd.Timedelta(minutes=1)
         nb = nb[(nb.index >= pd.Timestamp(a.since, tz=am.NY) - pd.Timedelta(days=45)) & (nb.index < pd.Timestamp(min(a.until, "2099-01-01"), tz=am.NY) + pd.Timedelta(days=1))]
-    words.update({k: f"ES {am.describe(x)}" for k, x in es.items()})
     with ProcessPoolExecutor(min(a.workers, os.cpu_count() or 1)) as ex:
         parts = list(ex.map(_es_day, [(d, bars[d], g[d], es) for d in days]))
-    nlib = vl.load()
     R = vl.Runner(nb, days[0])
-    spec = {x.library_id: vl.from_spec(x.spec) for x in nlib.itertuples()} | {k: e["model"] for k, e in soft.items() if e["engine"] == "vwap"}
-    fresh.update(dict(zip(nlib.library_id, nlib.picked_through.astype(str))))
-    fresh.update({k: "2026-12-15" for k in at.candidates()} | {k: e["in_sample_through"] for k, e in soft.items()})
-    words.update({k: f"NQ {vl.words(*x)}" for k, x in spec.items()})
     cache, new = {}, []
     for k, x in spec.items():
         q = nq_trades(R, *x, cache)
@@ -232,10 +260,9 @@ def main(argv=None) -> int:
     k = table(t)
     print(f"traded {len(k):,}, made money {int((k.net > 0).sum()):,}, median ${k.net.median():,.0f}")
 
-    pd.set_option("display.width", 300, "display.max_columns", 40, "display.max_colwidth", 400)
     out = p(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    singles, picks = choose(t, all_days, a.min_trades)
+    singles, picks = choose(t, all_days, a.min_trades, peak=peak)
     r = show(t, picks, fresh, words)
     print(f"\nTOP 10, singles and combinations, at least {a.min_trades} trades"); print(r.drop(columns="rules").round(2).to_string(index=False)); print("\n".join(f"  {i + 1}. {w}" for i, w in enumerate(r.rules)) if len(r) else "none")
     s = show(t, [(i,) for i in singles[singles.trades >= a.min_trades].head(15).index], fresh, words)
@@ -245,7 +272,7 @@ def main(argv=None) -> int:
     print("\nSOFT LOCKS"); print(show(t, [(i,) for i in soft], fresh, words).drop(columns="rules").round(2).to_string(index=False))
     if len(all_days) >= 4:
         a1, a2 = all_days[:len(all_days) // 2], all_days[len(all_days) // 2:]
-        _, early = choose(t[t.day.isin(a1)], a1, max(a.min_trades // 2, 4))
+        _, early = choose(t[t.day.isin(a1)], a1, max(a.min_trades // 2, 4), peak=peak)
         e1, e2 = (show(t[t.day.isin(q)], early, fresh, words).drop(columns=["rules", "fresh_trades", "fresh_net"]) for q in (a1, a2))
         print(f"\nHOLD OUT: the ten best on {a1[0]} to {a1[-1]}"); print(e1.round(2).to_string(index=False))
         print(f"... and the same on {a2[0]} to {a2[-1]}"); print(e2.round(2).to_string(index=False))

@@ -28,6 +28,20 @@
       "engine": "vwap",
       "settings": {"kind": "band", "side": "both",
                    "spec": {"family": "ride", "level": 1.0, "ema": "5m", "vol": "falling", "stop": 2.0, "target": "r2"}}
+    },
+    "NQ-VWAP-FADE1000": {
+      "copied_from": "five VWAP retest strategies on NQ 2025-06-24..2026-12-23 (PR 67), strategy 1: 10:00 fade from 1 SD out, half way, no stop",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "plan", "side": "both",
+                   "spec": {"plan": {"stop": "none", "target": "half", "end": 389}, "size": [0.0, 1.0, 1.0], "slow": 0.0, "side": "both"}}
+    },
+    "NQ-VWAP-SHORT1015": {
+      "copied_from": "five VWAP retest strategies on NQ 2018-01-02..2026-12-23 (PR 67), strategy 2: 10:15 short from 1 SD above, band stop",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "plan", "side": "short",
+                   "spec": {"plan": {"at": 15, "until": 15, "stop": "bands", "end": 89}, "size": [0.0, 1.0, 1.0], "slow": 1.0, "side": "short"}}
     }
   }
 }

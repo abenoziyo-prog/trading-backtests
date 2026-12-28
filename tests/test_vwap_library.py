@@ -22,8 +22,8 @@ def test_library_file_and_specs_round_trip():
         assert vl.spec_of(kind, r, side) == x.spec and vl.lib_id(x.spec) == x.library_id and vl.family(kind, r) == x.family and vl.words(kind, r, side) == x.rules
 
 
-def test_soft_lock_has_the_three_nq_models_and_they_are_in_the_library():
-    assert set(VWAP) == {"NQ-VWAP-MEANREV", "NQ-VWAP-1030", "NQ-VWAP-BANDTREND"}
+def test_soft_lock_has_the_five_nq_models_and_they_are_in_the_library():
+    assert set(VWAP) == {"NQ-VWAP-MEANREV", "NQ-VWAP-1030", "NQ-VWAP-BANDTREND", "NQ-VWAP-FADE1000", "NQ-VWAP-SHORT1015"}
     ids = set(vl.load().library_id)
     for e in VWAP.values():
         kind, r, side = e["model"]

@@ -2,26 +2,56 @@
 
 envs/nq-vwap-library/library.csv.gz holds every distinct VWAP model that made money on the last 18 months after costs
 (scripts/build_vwap_library.py). A model is (kind, spec, side): kind "band" is a quant.live.vwap_models.Spec, kind
-"retest" a quant.live.vwap_retest.Rule, kind "plan" a quant.live.vwap_plans.Sized (ari's five strategies). All of them trade one NQ contract, use price and volume only, and are flat at
-16:00. Days after a model's picked_through date are its out-of-sample record (scripts/algo_track.py).
+"retest" a quant.live.vwap_retest.Rule, kind "plan" a quant.live.vwap_plans.Sized (ari's five strategies). Two more kinds
+are followed in algo-soft-lock but are not in the library file: "timed" (quant.live.vwap_timed) and "asym"
+(quant.live.vwap_asym, whose half off means ten micros instead of one contract). All of them trade one NQ contract, use
+price and volume only, and are flat at 16:00. Days after a model's picked_through date are its out-of-sample record (scripts/algo_track.py).
 """
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from quant.live import vwap_asym as va
 from quant.live import vwap_models as m
 from quant.live import vwap_plans as pl
 from quant.live import vwap_retest as v
+from quant.live import vwap_timed as vt
 
 NAME = "nq-vwap-library"
 PATH = Path(__file__).resolve().parents[3] / "envs" / NAME / "library.csv.gz"
 DD_FLOOR, CORR = 250.0, 0.7                      # as in quant.live.model_library
+
+
+@dataclass(frozen=True)
+class TimedRule:
+    at: int
+    entry: str
+    stop: str
+    target: str
+    end: str
+    flip: bool
+    days: tuple                                  # one of vwap_timed.FILTERS
+
+    def words(self) -> str:
+        return vt.words(self.at, self.entry, self.stop, self.target, self.end, self.flip, self.days)
+
+
+@dataclass(frozen=True)
+class AsymRule:
+    at: int
+    style: str
+    way: str
+    path: tuple                                  # one of vwap_asym.PATHS
+    days: tuple
+
+    def words(self) -> str:
+        return va.words(self.at, self.style, self.way, self.path, self.days)
 
 
 def model(kind: str, spec: dict):
@@ -31,6 +61,8 @@ def model(kind: str, spec: dict):
         return v.Rule(**{k: tuple(x) if isinstance(x, list) else x for k, x in spec.items()})
     if kind == "plan":
         return pl.Sized(pl.Plan(**spec["plan"]), tuple(spec["size"]), spec["slow"], spec["side"])
+    if kind in ("timed", "asym"):
+        return {"timed": TimedRule, "asym": AsymRule}[kind](**{k: tuple(x) if isinstance(x, list) else x for k, x in spec.items()})
     raise ValueError(kind)
 
 
@@ -83,6 +115,24 @@ class Runner:
         self.days = [d for d in v.make_days(b[b.index >= pd.Timestamp(start, tz=v.NY)]) if d.day in want]
         self._side: dict = {}
         self.plans = pl.Table(self.days, mk)
+        self._bars, self._clock = b, None
+
+    def _clocked(self, kind: str, r) -> tuple[np.ndarray, np.ndarray]:
+        """The timed and asym rules compare the opening range with the 20 sessions before, so they run on all the bars.
+        A day without five earlier sessions has no such average: NaN, not "no trade"."""
+        if self._clock is None:
+            self._clock = va.Asym(v.make_days(self._bars), self.mk)
+        X = self._clock
+        T = X.T
+        if kind == "timed":
+            usd, on = next((x[4], x[5]) for x in T.paths(r.at, r.entry) if x[:4] == (r.stop, r.target, r.end, r.flip))
+        else:
+            R, D, on = (x[va.PATHS.index(r.path)] for x in X.run(r.at, r.style, r.way))
+            usd = R * D * self.mk.point
+        on = on & T.filters(r.at)[:, vt.FILTERS.index(r.days)]
+        usd = np.where(np.isnan(T.usual), np.nan, np.where(on, usd, 0.0))
+        k = np.searchsorted(T.day, [d.day for d in self.days])
+        return usd[k], on[k].astype(int)
 
     def _one(self, r, s: str):
         if (r, s) not in self._side:
@@ -90,12 +140,14 @@ class Runner:
         return self._side[r, s]
 
     def run(self, kind: str, r, side: str) -> tuple[np.ndarray, np.ndarray]:
-        """(net $, trades) per day."""
+        """(net $, trades) per day; NaN $ where the history is too short to know."""
         if kind == "band":
             x = [self._one(r, s) for s in ("long", "short") if side in (s, "both")]
             return sum(a[0] for a in x), sum(a[1] for a in x)
         if kind == "plan":
             return self.plans.run(r)[:2]
+        if kind in ("timed", "asym"):
+            return self._clocked(kind, r)
         t = [v.run_day(d, r, self.mk) for d in self.days]
         return np.array([sum(q[2] for q in x) for x in t], float), np.array([len(x) for x in t])
 

@@ -54,7 +54,8 @@ def day_rows(day: str, res: pd.DataFrame, stats: pd.DataFrame, env: dict, long_h
 
 
 def vwap_rows(days: list[str], bars: pd.DataFrame, env: dict, costs: am.Costs = am.Costs()) -> pd.DataFrame:
-    """Ledger rows of the NQ VWAP models. Days without a whole NQ cash session (early closes, missing bars) give none."""
+    """Ledger rows of the NQ VWAP models. Days without a whole NQ cash session (early closes, missing bars) give none, and
+    neither do days with too little history for a model that needs it."""
     if not len(bars) or not env:
         return pd.DataFrame()
     R = vl.Runner(bars, min(days))
@@ -62,7 +63,7 @@ def vwap_rows(days: list[str], bars: pd.DataFrame, env: dict, costs: am.Costs = 
     for k, e in env.items():
         p, n = R.run(*e["model"])
         for i, d in enumerate(R.day):
-            if d in days:
+            if d in days and np.isfinite(p[i]):
                 x = R.days[i]
                 hold = (x.c[-1] - x.o[0] - 2 * costs.slip_pts) * R.mk.point - 2 * costs.commission
                 rows.append(dict(day=d, model_id=k, version=e["version"],

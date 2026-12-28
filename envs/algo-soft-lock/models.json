@@ -42,6 +42,34 @@
       "engine": "vwap",
       "settings": {"kind": "plan", "side": "short",
                    "spec": {"plan": {"at": 15, "until": 15, "stop": "bands", "end": 89}, "size": [0.0, 1.0, 1.0], "slow": 1.0, "side": "short"}}
+    },
+    "NQ-VWAP-TIMED-A": {
+      "copied_from": "timed VWAP entries on NQ 2018-01-02..2026-12-23 (PR 69), model A: 10:00 short, half way, then join",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "timed", "side": "both",
+                   "spec": {"at": 0, "entry": "now", "stop": "or0.5", "target": "half", "end": "10:30", "flip": true, "days": ["above", ">=0.5", "with", "narrow", "any"]}}
+    },
+    "NQ-VWAP-TIMED-B": {
+      "copied_from": "timed VWAP entries on NQ 2018-01-02..2026-12-23 (PR 69), model B: 10:00 short past VWAP, no stop to 10:30, then join",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "timed", "side": "both",
+                   "spec": {"at": 0, "entry": "now", "stop": "none", "target": "past", "end": "10:30", "flip": true, "days": ["above", "any", "any", "narrow", "stretching"]}}
+    },
+    "NQ-VWAP-JOIN1000": {
+      "copied_from": "asymmetric risk model on NQ 2018-01-02..2026-12-23 (PR 70), 10:00 trade away from VWAP, 15-minute swing stop, half off at 1.1R, ATR trail",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "asym", "side": "both",
+                   "spec": {"at": 0, "style": "now", "way": "join", "path": ["swing", false, false, "1.1R half", "atr"], "days": ["both", ">=1", "any", "wide", "stretching"]}}
+    },
+    "NQ-VWAP-TURN1030": {
+      "copied_from": "asymmetric risk model on NQ 2018-01-02..2026-12-23 (PR 70), 10:30 back to VWAP after a 0.25 SD turn, 15-minute swing stop, half off at VWAP, 30-minute trail",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "asym", "side": "both",
+                   "spec": {"at": 30, "style": "turn", "way": "fade", "path": ["swing", false, true, "vwap half", "low30"], "days": ["both", "any", "any", "wide", "any"]}}
     }
   }
 }

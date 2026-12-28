@@ -16,7 +16,7 @@ reports/algo/track/track_<last day>.csv for Google Sheets:
 Days up to 2026-12-15 are in-sample (the candidates were picked on them); only later days count.
 
 Every run also follows the algo-soft-lock environment (envs/algo-soft-lock/models.json, quant.live.soft_lock): its own
-ledger.csv, scorecard and trades in reports/algo/algo-soft-lock/. Those models read price only, so they are recorded
+ledger.csv, scorecard and trades in reports/algo/algo-soft-lock/. Most of those models read price only, so they are recorded
 even when a day has no greeks. Its NQ VWAP models need the recorded NQ bars (recorder stream fut_bars/NQ or
 <archive>/NQ_1min.parquet). With --library the NQ VWAP library (envs/nq-vwap-library) is followed too:
 vwap_library_ledger.csv and vwap_library_scorecard.csv.
@@ -88,7 +88,7 @@ def main(argv=None) -> int:
             print(f"{d}: greeks {'NONE (charm and greek filters cannot trigger)' if greeks[d] is None else f'{len(greeks[d])} minutes'}")
         missing = [d for d in days if greeks[d] is None or "charm" not in greeks[d]]
         nq = nq_bars(days, arch, root)
-        track_soft_lock(days, bars, costs, ROOT / "reports" / "algo" / sl.NAME if not a.out else Path(a.out) / sl.NAME, nq)
+        track_soft_lock(days, bars, costs, ROOT / "reports" / "algo" / sl.NAME if not a.out else Path(a.out) / sl.NAME, nq, greeks, root)
         if a.library:
             track_vwap_library(days, nq, Path(a.out) if a.out else ROOT / "reports" / "algo" / "track")
         if missing and not a.allow_no_greeks:
@@ -188,19 +188,23 @@ def track_vwap_library(days, nq, out) -> None:
         print(f"NQ VWAP library {d}: {len(on):,} of {len(g):,} models traded, {int((on.pnl_usd > 0).sum()):,} made money, median ${on.pnl_usd.median():,.0f}")
 
 
-def track_soft_lock(days, bars, costs, out, nq=None) -> None:
+def track_soft_lock(days, bars, costs, out, nq=None, greeks=None, root=None) -> None:
     """The algo-soft-lock models on `days`: ledger.csv, scorecard.csv and trades_<last day>.csv in `out`."""
     full = sl.load()
     env = {k: e for k, e in full.items() if e["engine"] == "algo"}
     models = {k: e["model"] for k, e in env.items()}
-    levels = {d: lv.frame(bars[d], d, None) for d in days}
+    greeks = greeks or {}
+    levels = {d: lv.with_levels(greeks.get(d), lv.frame(bars[d], d, root)) for d in days}
     runs = tw.run_days(days, bars, levels, models, costs)
     new, trades = [], []
     for d in days:
         eq = tw.equity({d: runs[d]}, list(models), costs)
         cash = bars[d][bars[d].index > pd.Timestamp(d, tz=am.NY) + pd.Timedelta(hours=9, minutes=30)]
         hold = (cash.close.iloc[-1] - cash.open.iloc[0] - 2 * costs.slip_pts) * am.POINT - 2 * costs.commission
-        new.append(sl.day_rows(d, runs[d]["res"], tw.equity_stats(eq, list(models)), env, float(hold)))
+        use = {k: e for k, e in env.items() if greeks.get(d) is not None or not sl.needs_greeks(e["model"])}
+        if len(use) < len(env):
+            print(f"{sl.NAME}: no greeks on {d}, so no row for {', '.join(k for k in env if k not in use)}")
+        new.append(sl.day_rows(d, runs[d]["res"], tw.equity_stats(eq, list(models)), use, float(hold)))
         if len(runs[d]["trades"]):
             trades.append(runs[d]["trades"])
     more = sl.vwap_rows(days, nq if nq is not None else pd.DataFrame(), {k: e for k, e in full.items() if e["engine"] == "vwap"})
@@ -213,7 +217,7 @@ def track_soft_lock(days, bars, costs, out, nq=None) -> None:
     lp = out / "ledger.csv"
     ledger = sl.merge_ledger(pd.read_csv(lp) if lp.exists() else None, pd.concat(new, ignore_index=True))
     ledger.to_csv(lp, index=False)
-    sc = sl.scorecard(ledger, full)
+    sc = sl.scorecard(ledger, full, sl.groups())
     sc.to_csv(out / "scorecard.csv", index=False)
     if trades:
         pd.concat(trades, ignore_index=True).to_csv(out / f"trades_{days[-1]}.csv", index=False)

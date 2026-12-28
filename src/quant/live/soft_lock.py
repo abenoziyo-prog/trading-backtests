@@ -6,7 +6,8 @@ Every ledger row carries a short hash of the settings: when a model's settings c
 but no longer count, so the out-of-sample record is always of the current settings.
 
 Most models trade ES through quant.live.algo_models. An entry with "engine": "vwap" trades one NQ contract through
-quant.live.vwap_library (keys kind, side, spec).
+quant.live.vwap_library (keys kind, side, spec). "groups" names sets of models that are followed as one, one row per set
+in the scorecard. A model that needs greeks gets no row on a day without them.
 """
 from __future__ import annotations
 
@@ -42,6 +43,17 @@ def load(path: Path = CONFIG) -> dict:
         out[k] = dict(engine="algo", model=am.Model(**{**s, "lens": tuple(s["lens"])}), in_sample_through=v["in_sample_through"],
                       version=settings_hash(s))
     return out
+
+
+def groups(path: Path = CONFIG) -> dict:
+    return json.loads(Path(path).read_text()).get("groups", {})
+
+
+def needs_greeks(m: am.Model) -> bool:
+    """True when a rule reads the greeks or a level made from them (gamma flip, walls)."""
+    rules = "&".join((m.greek, m.lsize, m.dexit)).split("&")
+    return any(x != "none" for x in (m.gexit, m.csize, m.cexit)) or any(
+        w in r for r in rules for w in ("flip", "wall", "gamma", "charm", "vanna", "delta", "vega", "theta"))
 
 
 def day_rows(day: str, res: pd.DataFrame, stats: pd.DataFrame, env: dict, long_hold: float) -> pd.DataFrame:
@@ -80,9 +92,25 @@ def merge_ledger(old: pd.DataFrame | None, new: pd.DataFrame) -> pd.DataFrame:
             .sort_values(["day", "model_id"], ignore_index=True))
 
 
-def scorecard(ledger: pd.DataFrame, env: dict) -> pd.DataFrame:
-    """Per model, current settings only: in-sample and out-of-sample days, total, closing drawdown, long-and-hold."""
+def group_ledger(ledger: pd.DataFrame, env: dict, sets: dict) -> tuple[pd.DataFrame, dict]:
+    """(rows, env) of each set as if it were one model: only days on which every member has a row count."""
+    rows, out = [], {}
+    for name, ids in sets.items():
+        out[name] = dict(version="group", in_sample_through=max(env[i]["in_sample_through"] for i in ids))
+        x = ledger[ledger.model_id.isin(ids) & (ledger.version == ledger.model_id.map({i: env[i]["version"] for i in ids}))]
+        for d, g in x.groupby("day"):
+            if g.model_id.nunique() == len(ids):
+                rows.append(dict(day=d, model_id=name, version="group", pnl_usd=g.pnl_usd.sum(), long_hold_usd=g.long_hold_usd.sum()))
+    return pd.DataFrame(rows, columns=["day", "model_id", "version", "pnl_usd", "long_hold_usd"]), out
+
+
+def scorecard(ledger: pd.DataFrame, env: dict, sets: dict | None = None) -> pd.DataFrame:
+    """Per model and set of models, current settings only: in-sample and out-of-sample days, total, closing drawdown,
+    long-and-hold (for a set: one contract of each member)."""
     rows = []
+    if sets:
+        more, extra = group_ledger(ledger, env, sets)
+        ledger, env = pd.concat([ledger, more], ignore_index=True), {**env, **extra}
     for k, e in env.items():
         g = ledger[(ledger.model_id == k) & (ledger.version == e["version"])]
         for tag in ("in-sample", "out-of-sample"):

@@ -28,3 +28,20 @@ def test_record_restarts_when_settings_change():
 def test_same_day_rerun_replaces():
     led = sl.merge_ledger(pd.DataFrame([_row("2026-12-28", 1.0)]), pd.DataFrame([_row("2026-12-28", 2.0)]))
     assert list(led.pnl_usd) == [2.0]
+
+
+def test_sizing_copies_match_the_tracker_and_need_greeks():
+    from quant.live import model_library as ml
+
+    env, pool = sl.load(), ml.pool()
+    for k in ("B03202", "B03202|S01", "B03202|S07"):
+        assert env[k]["model"] == pool[k][2]
+    assert {k for k, e in env.items() if e["engine"] == "algo" and sl.needs_greeks(e["model"])} == {"B03202|S01"}
+
+
+def test_group_counts_only_days_with_every_member():
+    env = {k: dict(in_sample_through="2026-12-24", version="v1") for k in "AB"}
+    rows = [{**_row(d, u), "model_id": k} for d, k, u in (("2026-12-28", "A", 100.0), ("2026-12-28", "B", -30.0), ("2026-12-29", "A", 50.0))]
+    sc = sl.scorecard(pd.DataFrame(rows), env, {"G": ["A", "B"]}).set_index(["model_id", "sample"])
+    assert sc.loc[("G", "out-of-sample"), ["days", "total_usd"]].tolist() == [1, 70.0]
+    assert all(i in sl.load() for ids in sl.groups().values() for i in ids)

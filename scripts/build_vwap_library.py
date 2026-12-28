@@ -27,6 +27,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 
 import algo_vwap as A  # noqa: E402
 import algo_vwap_models as S  # noqa: E402
+from quant.live import soft_lock as sl  # noqa: E402
 from quant.live import vwap_library as L  # noqa: E402
 from quant.live import vwap_models as m  # noqa: E402
 from quant.live import vwap_plans as pl  # noqa: E402
@@ -80,6 +81,10 @@ def build(b: pd.DataFrame, end: str, min_trades: int, extra: list, procs: int = 
         for best in p.imap(_best_sizes, Q, chunksize=16):
             for r, x in best:
                 add("plan", r, r.side, x)
+        for e in sl.load().values():                       # the soft-locked sizes stay in the library as they are
+            if e["engine"] == "vwap" and e["model"][0] == "plan":
+                r = e["model"][1]
+                add("plan", r, r.side, _T.run(r))
     P = np.stack(P)
     print(f"{3 * len(G) + len(H) + len(Q) * len(pl.SIDES) * len(pl.SIZES) * len(pl.SLOWS):,} settings, {len(P):,} profitable over 18 months with at least {min_trades} trades")
     _, first, inv = np.unique(P.round(2), axis=0, return_index=True, return_inverse=True)

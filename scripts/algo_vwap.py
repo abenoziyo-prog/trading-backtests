@@ -2,12 +2,13 @@
 
     python scripts/algo_vwap.py --bars FILE [FILE ...] --volume-from NQ_FILE [NQ_FILE ...] [--start 2024-01-01] [--market NQ]
 
---bars: 1-minute parquet files (bar START, any timezone, columns open/high/low/close), earlier files win where they
-overlap. Volume is estimated from the minute of the day and the bar's range, fitted on the real futures files given in
+--bars: 1-minute parquet files (bar START, any timezone, columns open/high/low/close). Each later file is only used after
+the last bar of the ones before it, so two feeds at different price levels are never mixed inside a day. Volume is estimated from the minute of the day and the bar's range, fitted on the real futures files given in
 --volume-from (scripts/algo_sizing_trades.fit_volume), and the real volume is used wherever those files have it.
 
 Writes to reports/algo/vwap/: article.csv (the article's numbers and the coin-flip benchmark), grid.csv (every setting,
-by period), walk_forward.csv (best setting of each family chosen on the past, scored on the next quarter),
+by period), holdout.csv (best
+settings before the article's period, scored on it), walk_forward.csv (best setting of each family chosen on the past, scored on the next quarter),
 b01942.csv (B01942|E07 on the same bars, split by the article's conditions).
 """
 from __future__ import annotations
@@ -47,6 +48,8 @@ def read(files: list[str]) -> pd.DataFrame:
         x = x[["open", "high", "low", "close", "volume"]]
         x.index = pd.DatetimeIndex(x.index)
         x.index = x.index.tz_localize(v.NY) if x.index.tz is None else x.index.tz_convert(v.NY)
+        if parts:                                         # start on the first whole day after the earlier file
+            x = x[x.index >= max(q.index.max() for q in parts).normalize() + pd.Timedelta(days=1)]
         parts.append(x)
     b = pd.concat(parts)
     b = b[~b.index.duplicated(keep="first")].sort_index()
@@ -185,7 +188,7 @@ def main(argv=None) -> int:
     print(pd.DataFrame(dict(settings=s.size(), profitable=s.net.apply(lambda q: (q > 0).mean()), median_net=s.net.median(), best=s.net.max(), best_t=s.t.max(),
                             up_every_year=g.assign(k=(g[yc] > 0).all(axis=1)).groupby("family", sort=False).k.sum())).round(2).to_string())
     print(g[g.trades >= 40].sort_values("t", ascending=False).groupby("family", sort=False).head(5).round(2).to_string(index=False))
-    # luck: flip the sign of whole days at random (gross of nothing: the grid's own dependence is kept)
+    # luck: flip the sign of whole days at random around each setting's own mean (the overlap between settings is kept)
     rng = np.random.default_rng(0)
     use = C.sum(1) >= 40
     Z = P[use] - P[use].mean(1, keepdims=True)
@@ -194,6 +197,20 @@ def main(argv=None) -> int:
     best = g[use].t.max()
     print(f"luck check: best t {best:.2f}; with no edge the best of these {use.sum()} settings reaches a median {np.median(null):.2f}, "
           f"95th pct {np.quantile(null, .95):.2f}; p = {np.mean(np.array(null) >= best):.2f}")
+
+    # chosen on everything before the article's period, scored on it
+    pre, rows = day < ARTICLE[0], []
+    for f in dict.fromkeys(fam):
+        idx = np.flatnonzero((fam == f) & (C[:, pre].sum(1) >= 40))
+        tp = np.array([tstat(P[j][pre]) for j in idx])
+        for rank, j in enumerate(idx[np.argsort(-tp)[:3]], 1):
+            rows.append(dict(family=f, rank=rank, rules=G[j].words(), trades_before=C[j][pre].sum(), net_before=P[j][pre].sum(), t_before=tstat(P[j][pre]),
+                             trades_after=C[j][art].sum(), net_after=P[j][art].sum(), t_after=tstat(P[j][art]), dd_after=dd(P[j][art])))
+        aft = np.array([tstat(P[j][art]) for j in idx])
+        print(f"{f}: rank correlation of settings before vs in the article's period {pd.Series(tp).rank().corr(pd.Series(aft).rank()):.2f}")
+    ho = pd.DataFrame(rows)
+    ho.round(2).to_csv(out / "holdout.csv", index=False)
+    print(ho.round(2).to_string(index=False))
 
     q = pd.PeriodIndex(day, freq="Q").astype(str).to_numpy()
     wf, wp = walk_forward(P, C, fam, q)

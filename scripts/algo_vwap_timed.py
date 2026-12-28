@@ -68,7 +68,7 @@ class Search:
 
 
 def tstat(s, sq, n_days):
-    return s / np.sqrt(np.maximum(sq - s * s / n_days, 1.0))
+    return s / np.sqrt(np.maximum(sq - s * s / n_days, 1e-6))
 
 
 def top(S: Search, score: np.ndarray, ok: np.ndarray, q: np.ndarray, m: int, corr: float = .7, pool: int = 3000):

@@ -205,6 +205,8 @@ def main(argv=None) -> int:
         z = P[ks][:, now].mean(0)
         wf.append(z)
         rows.append(dict(year=y, net=z.sum(), t=A.tstat(z), max_dd=A.dd(z), picks_up=int((P[ks][:, now].sum(1) > 0).sum()), picks=len(ks), trades=int(C[ks][:, now].sum())))
+    if not wf:
+        return 0
     w = np.concatenate(wf)
     rows.append(dict(year="all", net=w.sum(), t=A.tstat(w), max_dd=A.dd(w)))
     wd = pd.DataFrame(rows)

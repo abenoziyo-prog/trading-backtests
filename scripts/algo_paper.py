@@ -15,6 +15,9 @@ One set of files per session in reports/paper/:
   <day>_summary.txt   totals: libraries, soft locks, combinations
 and ledger.csv, one row per model and session, written after the close. --page also writes the totals as paper.html, with
 a copy of the trades, to a folder that bots/map_server.py serves.
+When the prices stop before the close (recorder down, Schwab login expired) the session stays unfinished: no closing
+prices, no ledger rows. The recorder fetches the missing bars at its next start, and --once then finishes the session
+(from 07:00 New York): positions taken live get their real exits, trades of the missing hours are logged as not live.
 """
 from __future__ import annotations
 
@@ -160,6 +163,40 @@ def read_all(day: str, archive: Path, root: Path, tries: int = 3):
             time.sleep(2)
 
 
+def unfinished(out: Path, today: str) -> list[str]:
+    """Earlier sessions with a log but no ledger rows."""
+    f = out / "ledger.csv"
+    done = set(pd.read_csv(f, usecols=["day"]).day) if f.exists() else set()
+    return [d for d in sorted(x.name[:10] for x in out.glob("????-??-??_trades.csv")) if d < today and d not in done]
+
+
+def finish(a, ex, sets, words, p, day: str) -> bool:
+    """Complete an interrupted session from bars that arrived later. False while they are still missing."""
+    es, nq, g, levels = read_all(day, p(a.archive), p(a.root))
+    need = pp.session_minutes(day)
+    if not len(es) or not len(nq) or min(pp.fill_day(es, day)[1], pp.fill_day(nq, day)[1]) < need:
+        print(f"{day} is unfinished and its bars are still missing", flush=True)
+        return False
+    out, d0 = p(a.out), pd.Timestamp(day, tz=am.NY) + pd.Timedelta(minutes=570)
+    S = Session(day, out)
+    ev = pd.read_csv(S.f["events.csv"])
+    S.book = pp.reopen(S.book, ev)
+    shut = S.book[S.book.status == "closed"]
+    start = int(max(shut.exit_bar.max(), S.book.entry_bar.max())) + 1 if len(shut) else 0
+    print(f"finishing {day} from {pp.clock(start - 1)}: {int((S.book.status == 'open').sum())} open positions", flush=True)
+    for m in [*range(start + a.step, need, a.step), 390]:
+        end = d0 + pd.Timedelta(minutes=m)
+        cut = lambda x: x[x.index <= end] if len(x) else x
+        q = cut(g)
+        x, known = cycle(ex, a.workers, day, cut(es), cut(nq), q if len(q) else None, levels.where(levels.index.to_series() <= end))
+        S.step(x, known, pd.Timestamp.now(tz=am.NY))
+    S.book = pp.close_all(S.book, known, pd.Timestamp.now(tz=am.NY))
+    S.write(f"Paper session {day}, final. The live prices stopped at about {pp.clock(start - 1)} New York; the rest was completed from bars that arrived later.", sets, words)
+    S.ledger(out)
+    print(f"finished {day}", flush=True)
+    return True
+
+
 def nothing_today(out: Path, now: pd.Timestamp) -> bool:
     """For --once, which cron starts every five minutes: weekends, before 09:20, after 17:00, or the day is already closed."""
     f, mins = out / "ledger.csv", now.hour * 60 + now.minute
@@ -184,16 +221,19 @@ def live(a, ex, sets, words, p) -> int:
             seen = pd.Timestamp.now(tz=am.NY)
             S = Session(day, out)
             n = S.step(x, known, seen) if max(known.values()) else 0
+            whole = min(known.values()) >= pp.session_minutes(day)
             final = final and (min(known.values()) == 390 or mins >= 980 or not max(known.values()))
             if max(known.values()):
-                if final:
+                if final and whole:
                     S.book = pp.close_all(S.book, known, seen)
                 gap = {k: mins - 570 - v for k, v in known.items()}
-                note = "" if final or max(gap.values()) <= 6 else f"  WARNING: bars are {max(gap.values())} minutes behind"
+                last = pp.clock(min(known.values()) - 1)
+                note = "" if whole or not final and max(gap.values()) <= 6 else (f"  WARNING: no new prices since {last} New York. Check the recorder and the Schwab login on the server."
+                                                                                + (" The session is unfinished." if final else ""))
                 greeks = f"greeks to {g.index[-1]:%H:%M}" if len(g) else "no greeks today, so greek sizing and filters are off"
-                head = f"Paper session {day}, {'final' if final else f'at {seen:%H:%M}'} New York. ES bars to {pp.clock(known['ES'] - 1)}, NQ to {pp.clock(known['NQ'] - 1)}, {greeks}.{note}{'  Last copy failed: ' + err if err else ''}"
+                head = f"Paper session {day}, {'final' if final and whole else f'at {seen:%H:%M}'} New York. ES bars to {pp.clock(known['ES'] - 1)}, NQ to {pp.clock(known['NQ'] - 1)}, {greeks}.{note}{'  Last copy failed: ' + err if err else ''}"
                 S.write(head, sets, words, p(a.page) if a.page else None)
-                if final:
+                if final and whole:
                     S.ledger(out)
                 print(f"{seen:%H:%M:%S} {n} events, {int((S.book.status == 'open').sum())} open, {len(S.book)} trades, cycle {time.time() - t0:.0f}s {greeks}{note} {err}", flush=True)
             else:
@@ -249,6 +289,7 @@ def main(argv=None) -> int:
     ap.add_argument("--library", default="reports/algo/library/library.csv")
     ap.add_argument("--out", default="reports/paper")
     ap.add_argument("--workers", type=int, default=min(3, os.cpu_count() or 1))
+    ap.add_argument("--finish", metavar="DAY", help="complete an interrupted session now, once its bars are there")
     ap.add_argument("--once", action="store_true", help="stop after today's session; do nothing when there is none to follow")
     ap.add_argument("--page", help="folder for paper.html and paper_trades.csv")
     ap.add_argument("--status", action="store_true")
@@ -265,12 +306,18 @@ def main(argv=None) -> int:
         f = sorted(p(a.out).glob("*_summary.txt"))
         print(f[-1].read_text() if f else "no session yet")
         return 0
-    if a.once and nothing_today(p(a.out), pd.Timestamp.now(tz=am.NY)):
+    now = pd.Timestamp.now(tz=am.NY)
+    todo = unfinished(p(a.out), f"{now:%Y-%m-%d}") if a.once and now.dayofweek < 5 and 420 <= now.hour * 60 + now.minute < 560 else []
+    if a.finish:
+        todo = [a.finish]
+    if a.once and not todo and nothing_today(p(a.out), now):
         return 0
     library = str(p(a.library))
     es, nq, sets, words = load_models(library)
     print(f"{len(es):,} ES models, {len(nq):,} NQ models" + ("" if Path(library).exists() else f"; no ES library at {library}"), flush=True)
     with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(library,)) as ex:
+        if todo:
+            return 0 if all([finish(a, ex, sets, words, p, d) for d in todo]) else (0 if a.once else 1)
         return (replay if a.demo or a.replay else live)(a, ex, sets, words, p)
 
 

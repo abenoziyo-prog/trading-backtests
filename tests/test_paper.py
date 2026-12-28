@@ -68,15 +68,51 @@ def test_summary_and_page_show_live_trades_only():
     for f in (p.summary, p.page):
         text = f(book, {"Soft locks": ["X", "Z"]}, {"G": ("X",)}, "head <b>", {"X": "it's"})
         assert "+$1,234" in text and "no trades yet" in text and "+$2,011" not in text
-    assert "head &lt;b&gt;" in text
+    assert "head &lt;b&gt;" in text and "class=warn" not in text
+    assert "class=warn" in p.page(book, {}, {}, "x  WARNING: no new prices", {})
 
 
-def test_cron_start_stops_at_once_outside_a_session(tmp_path):
+def _script():
     import importlib.util
     from pathlib import Path
     sp = importlib.util.spec_from_file_location("algo_paper_script", Path(__file__).resolve().parents[1] / "scripts" / "algo_paper.py")
     s = importlib.util.module_from_spec(sp)
     sp.loader.exec_module(s)
+    return s
+
+
+def test_interrupted_session_is_finished_with_the_real_exits(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    s = _script()
+    b = bars(days=30, seed=9)
+    day = b.index[-1].strftime("%Y-%m-%d")
+    d0 = pd.Timestamp(day, tz=p.NY) + pd.Timedelta(minutes=570)
+    es, levels = b[b.index > d0 - pd.Timedelta(days=4)], lv.frame(b, day, None)
+    s.M["es"] = {k: x[2] for k, x in at.candidates().items()}
+    s.M["nq"] = {x.library_id: vl.from_spec(x.spec) for x in vl.load().iloc[::60].itertuples()}
+    ex = NS(submit=lambda f, a: NS(result=lambda: f(a)))
+    a, no_g = NS(archive="", root="", out=str(tmp_path), workers=1, step=60, page=None), pd.DataFrame()
+    x, known = s.cycle(ex, 1, day, es[es.index <= d0 + pd.Timedelta(minutes=115)], b[b.index <= d0 + pd.Timedelta(minutes=115)], None, levels)
+    S = s.Session(day, tmp_path)
+    S.step(x, known, d0 + pd.Timedelta(minutes=117))
+    n_open = int((S.book.status == "open").sum())
+    S.book = p.close_all(S.book, known, d0 + pd.Timedelta(minutes=400))              # what the first version did at the close
+    S.write("h", {}, {})
+    assert n_open and s.unfinished(tmp_path, "2099-01-01") == [day]
+    monkeypatch.setattr(s, "read_all", lambda *q: (es[es.index <= d0 + pd.Timedelta(minutes=300)], b, no_g, levels))
+    assert not s.finish(a, ex, {}, {}, lambda q: tmp_path, day)                      # bars still missing: nothing changes
+    monkeypatch.setattr(s, "read_all", lambda *q: (es, b, no_g, levels))
+    assert s.finish(a, ex, {}, {}, lambda q: tmp_path, day) and s.unfinished(tmp_path, "2099-01-01") == []
+    whole, _ = s.cycle(ex, 1, day, es, b, None, levels)
+    got = s.Session(day, tmp_path).book
+    j = got.merge(whole, on=p.KEY, suffixes=("", "_w"), how="outer", indicator=True)
+    assert (j._merge == "both").all() and (j.usd - j.usd_w).abs().max() < .02
+    assert not got[got.entry_bar >= 115].live.any() and got.live.any()
+    assert "REVISED" not in set(pd.read_csv(tmp_path / f"{day}_events.csv").event)
+
+
+def test_cron_start_stops_at_once_outside_a_session(tmp_path):
+    s = _script()
     t = lambda x: pd.Timestamp(x, tz=p.NY)
     assert not s.nothing_today(tmp_path, t("2026-12-28 09:25")) and not s.nothing_today(tmp_path, t("2026-12-28 16:30"))
     assert all(s.nothing_today(tmp_path, t(x)) for x in ("2026-12-28 09:00", "2026-12-28 17:05", "2026-12-27 12:00"))

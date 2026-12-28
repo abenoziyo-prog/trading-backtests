@@ -77,3 +77,6 @@ before the open; it reads the recorder's files, simulates every kept model and s
 - Install or update, from the Mac: `ssh <user>@gex-map 'bash -s' < deploy/gcp/install_paper.sh`. A running engine takes new code at its next start.
 - ES library: `scp reports/algo/library/library.csv <user>@gex-map:paper-engine/reports/algo/library/`.
 - Stop it: `crontab -e` on the server, remove the `algo_paper.py` line, then `pkill -f algo_paper.py`.
+- If prices stop during a session (`WARNING` on the page), renew the Schwab login: `python bots/schwab_login.py`, then `pkill -f gex_live.py`
+  if the map is running (it starts again within 30 seconds). The engine finishes the interrupted session by itself the next weekday
+  from 07:00 New York, once the recorder has fetched the missing bars.

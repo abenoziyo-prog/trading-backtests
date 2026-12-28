@@ -18,6 +18,7 @@ from quant.live import vwap_library as vl
 from quant.live import vwap_models as vm
 from quant.live import vwap_plans as pl
 from quant.live import vwap_retest as v
+from quant.live.calendar import EARLY_CLOSES
 
 NY, N, LATE = am.NY, 390, 6
 COLS = ["model", "entry_bar", "side", "size", "entry", "exit_bar", "exit", "usd", "open", "why"]
@@ -117,6 +118,21 @@ def nq_trades(bars: pd.DataFrame, day: str, models: dict) -> pd.DataFrame:
     t["exit"] = t.entry + t.way * (t.usd + 2 * R.mk.commission) / R.mk.point      # average exit when it left in parts
     t["why"] = ""
     return t[COLS].drop_duplicates(KEY).reset_index(drop=True)
+
+
+def session_minutes(day: str) -> int:
+    """Cash minutes of the day: 390, or 210 on an early close."""
+    return 210 if day in EARLY_CLOSES else N
+
+
+def reopen(book: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+    """Trades marked closed without a logged CLOSE were only marked at the last price known: open again."""
+    b = book.copy()
+    e = events[events.event == "CLOSE"]
+    shut = set(zip(e.model, e.entry_bar_end, e.side))
+    k = (b.status == "closed").to_numpy() & np.array([(m, clock(i), s) not in shut for m, i, s in zip(b.model, b.entry_bar, b.side)], bool)
+    b.loc[k, ["status", "seen_close"]] = ["open", ""]
+    return b
 
 
 def clock(bar) -> str:
@@ -234,7 +250,9 @@ def page(book: pd.DataFrame, sets: dict, groups: dict, head: str, words: dict) -
     return ("<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=30><meta name=viewport content='width=device-width'><title>Paper engine</title><style>"
             ":root{color-scheme:light dark}body{font:14px/1.5 system-ui;margin:24px auto;max-width:900px;padding:0 16px}h1{font-size:20px;margin:0}h2{font-size:15px;margin:26px 0 6px}"
             "div{overflow-x:auto}table{border-collapse:collapse;width:100%}td,th{padding:4px 10px 4px 0;text-align:right;border-bottom:1px solid #8883;font-variant-numeric:tabular-nums;white-space:nowrap}"
-            "td:first-child,th:first-child{text-align:left}th{font-weight:500;opacity:.65}.up{color:light-dark(#127a3d,#5fd08a)}.dn{color:light-dark(#b3261e,#ff8a80)}.no{opacity:.55}p{margin:4px 0}</style>"
+            "td:first-child,th:first-child{text-align:left}th{font-weight:500;opacity:.65}.up{color:light-dark(#127a3d,#5fd08a)}.dn{color:light-dark(#b3261e,#ff8a80)}.no{opacity:.55}p{margin:4px 0}"
+            ".warn{background:#b3261e;color:#fff;padding:8px 12px;border-radius:6px;font-weight:600}</style>"
+            + (f"<p class=warn>{escape(head[head.index('WARNING'):])}</p>" if "WARNING" in head else "") +
             f"<h1>Paper engine</h1><p>{escape(head)}</p><p>{len(live):,} trades followed live, {int((live.status == 'open').sum()):,} open. "
             f"{int((book.status != 'withdrawn').sum()) - len(live):,} trades were found too late and are not counted. Simulated fills, no orders. "
             "<a href=paper_trades.csv>Trades (CSV)</a></p>"

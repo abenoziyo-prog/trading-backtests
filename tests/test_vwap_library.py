@@ -22,11 +22,14 @@ def test_library_file_and_specs_round_trip():
         assert vl.spec_of(kind, r, side) == x.spec and vl.lib_id(x.spec) == x.library_id and vl.family(kind, r) == x.family and vl.words(kind, r, side) == x.rules
 
 
-def test_soft_lock_has_the_five_nq_models_and_they_are_in_the_library():
-    assert set(VWAP) == {"NQ-VWAP-MEANREV", "NQ-VWAP-1030", "NQ-VWAP-BANDTREND", "NQ-VWAP-FADE1000", "NQ-VWAP-SHORT1015"}
+CLOCK = {"NQ-VWAP-TIMED-A", "NQ-VWAP-TIMED-B", "NQ-VWAP-JOIN1000", "NQ-VWAP-TURN1030"}
+
+
+def test_soft_lock_nq_models_and_the_first_five_are_in_the_library():
+    assert set(VWAP) == {"NQ-VWAP-MEANREV", "NQ-VWAP-1030", "NQ-VWAP-BANDTREND", "NQ-VWAP-FADE1000", "NQ-VWAP-SHORT1015"} | CLOCK
     ids = set(vl.load().library_id)
-    for e in VWAP.values():
-        kind, r, side = e["model"]
+    for k in set(VWAP) - CLOCK:
+        kind, r, side = VWAP[k]["model"]
         assert vl.lib_id(vl.spec_of(kind, r, side)) in ids
 
 
@@ -45,6 +48,18 @@ def test_rows_match_the_engines_and_skip_short_sessions():
     r = VWAP["NQ-VWAP-BANDTREND"]["model"][1]
     want = m.run_side(R.B.long, r, v.NQ)[0] + m.run_side(R.B.short, r, v.NQ)[0]
     np.testing.assert_allclose(rows[rows.model_id == "NQ-VWAP-BANDTREND"].pnl_usd, want, atol=0.01)
+
+
+def test_clock_models_use_the_days_before_and_never_guess_without_them():
+    b = bars(days=60, seed=3)
+    all_days = sorted(set(b.index.strftime("%Y-%m-%d")))
+    env = {k: VWAP[k] for k in CLOCK}
+    whole = sl.vwap_rows(all_days, b, env).set_index(["day", "model_id"])
+    assert (whole.groupby("model_id").trades.sum() > 0).sum() >= 3
+    one = sl.vwap_rows(all_days[-1:], b, env).set_index(["day", "model_id"])          # a daily run sees the same trade
+    assert len(one) == 4 and (one.pnl_usd - whole.pnl_usd.reindex(one.index)).abs().max() < .011
+    assert set(whole.index.get_level_values(0)) == set(all_days[5:])                  # no average yet: no row
+    assert sl.vwap_rows(all_days[-1:], b[b.index >= all_days[-3]], env).empty
 
 
 def test_tracker_follows_nq_from_the_recorder(tmp_path, monkeypatch):

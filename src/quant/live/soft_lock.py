@@ -4,6 +4,9 @@ envs/algo-soft-lock/models.json holds each model's settings and in_sample_throug
 chosen on. scripts/algo_track.py runs the set every time and keeps its own ledger under reports/algo/algo-soft-lock/.
 Every ledger row carries a short hash of the settings: when a model's settings change, its earlier rows stay in the file
 but no longer count, so the out-of-sample record is always of the current settings.
+
+Most models trade ES through quant.live.algo_models. An entry with "engine": "vwap" trades one NQ contract through
+quant.live.vwap_library (keys kind, side, spec).
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from quant.live import algo_models as am
+from quant.live import vwap_library as vl
 
 NAME = "algo-soft-lock"
 CONFIG = Path(__file__).resolve().parents[3] / "envs" / NAME / "models.json"
@@ -25,12 +29,17 @@ def settings_hash(settings: dict) -> str:
 
 
 def load(path: Path = CONFIG) -> dict:
-    """{id: dict(model, in_sample_through, version)}."""
+    """{id: dict(engine, model, in_sample_through, version)}; model is an algo_models.Model, or for the "vwap" engine
+    the (kind, settings, side) that vwap_library.Runner.run takes."""
     cfg = json.loads(Path(path).read_text())
     out = {}
     for k, v in cfg["models"].items():
         s = v["settings"]
-        out[k] = dict(model=am.Model(**{**s, "lens": tuple(s["lens"])}), in_sample_through=v["in_sample_through"],
+        if v.get("engine") == "vwap":
+            out[k] = dict(engine="vwap", model=(s["kind"], vl.model(s["kind"], s["spec"]), s["side"]),
+                          in_sample_through=v["in_sample_through"], version=settings_hash(s))
+            continue
+        out[k] = dict(engine="algo", model=am.Model(**{**s, "lens": tuple(s["lens"])}), in_sample_through=v["in_sample_through"],
                       version=settings_hash(s))
     return out
 
@@ -42,6 +51,25 @@ def day_rows(day: str, res: pd.DataFrame, stats: pd.DataFrame, env: dict, long_h
                               pnl_usd=round(float(r.net_usd.get(k, 0.0)), 2), trades=int(r.trades.get(k, 0)),
                               intraday_dd_usd=round(float(st.max_dd_usd.get(k, 0.0)), 2),
                               long_hold_usd=round(long_hold, 2)) for k, e in env.items()])
+
+
+def vwap_rows(days: list[str], bars: pd.DataFrame, env: dict, costs: am.Costs = am.Costs()) -> pd.DataFrame:
+    """Ledger rows of the NQ VWAP models. Days without a whole NQ cash session (early closes, missing bars) give none."""
+    if not len(bars) or not env:
+        return pd.DataFrame()
+    R = vl.Runner(bars, min(days))
+    rows = []
+    for k, e in env.items():
+        p, n = R.run(*e["model"])
+        for i, d in enumerate(R.day):
+            if d in days:
+                x = R.days[i]
+                hold = (x.c[-1] - x.o[0] - 2 * costs.slip_pts) * R.mk.point - 2 * costs.commission
+                rows.append(dict(day=d, model_id=k, version=e["version"],
+                                 sample="in-sample" if d <= e["in_sample_through"] else "out-of-sample",
+                                 pnl_usd=round(float(p[i]), 2), trades=int(n[i]), intraday_dd_usd=np.nan,
+                                 long_hold_usd=round(float(hold), 2)))
+    return pd.DataFrame(rows)
 
 
 def merge_ledger(old: pd.DataFrame | None, new: pd.DataFrame) -> pd.DataFrame:

@@ -7,6 +7,27 @@
       "in_sample_through": "2026-12-24",
       "settings": {"family": "stack_vwap", "tf": 1, "ma": "ema", "lens": [3, 8, 21], "side": "both", "exit": "vwap",
                    "stop": "none", "reentry": true, "greek": "asia_l:with"}
+    },
+    "NQ-VWAP-MEANREV": {
+      "copied_from": "18-month NQ VWAP search 2025-06-24..2026-12-23 (PR 66), mean reversion with falling volume",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "band", "side": "both",
+                   "spec": {"family": "revert", "level": 1.0, "trigger": "ema9", "vol": "falling", "fresh": true, "stop": 2.0, "target": "half"}}
+    },
+    "NQ-VWAP-1030": {
+      "copied_from": "18-month NQ VWAP search 2025-06-24..2026-12-23 (PR 66), back to VWAP at 10:30, tight stop",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "retest", "side": "both",
+                   "spec": {"family": "back", "at": 30, "band": [1.0, 2.0], "stop": 0.5, "target": 1.0, "end": 389}}
+    },
+    "NQ-VWAP-BANDTREND": {
+      "copied_from": "NQ VWAP search 2018-01-02..2026-12-23 (PR 66), band trend at 1 SD",
+      "in_sample_through": "2026-12-23",
+      "engine": "vwap",
+      "settings": {"kind": "band", "side": "both",
+                   "spec": {"family": "ride", "level": 1.0, "ema": "5m", "vol": "falling", "stop": 2.0, "target": "r2"}}
     }
   }
 }

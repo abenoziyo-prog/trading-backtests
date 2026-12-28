@@ -2,7 +2,7 @@
 
 envs/nq-vwap-library/library.csv.gz holds every distinct VWAP model that made money on the last 18 months after costs
 (scripts/build_vwap_library.py). A model is (kind, spec, side): kind "band" is a quant.live.vwap_models.Spec, kind
-"retest" a quant.live.vwap_retest.Rule. All of them trade one NQ contract, use price and volume only, and are flat at
+"retest" a quant.live.vwap_retest.Rule, kind "plan" a quant.live.vwap_plans.Sized (ari's five strategies). All of them trade one NQ contract, use price and volume only, and are flat at
 16:00. Days after a model's picked_through date are its out-of-sample record (scripts/algo_track.py).
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from quant.live import vwap_models as m
+from quant.live import vwap_plans as pl
 from quant.live import vwap_retest as v
 
 NAME = "nq-vwap-library"
@@ -28,11 +29,17 @@ def model(kind: str, spec: dict):
         return m.Spec(**spec)
     if kind == "retest":
         return v.Rule(**{k: tuple(x) if isinstance(x, list) else x for k, x in spec.items()})
+    if kind == "plan":
+        return pl.Sized(pl.Plan(**spec["plan"]), tuple(spec["size"]), spec["slow"], spec["side"])
     raise ValueError(kind)
 
 
 def spec_of(kind: str, r, side: str = "both") -> str:
     """Canonical JSON: the settings that differ from the defaults, with the kind and side."""
+    if kind == "plan":
+        d = asdict(r)
+        d["plan"] = {k: x for k, x in d["plan"].items() if x != asdict(pl.Plan())[k]}
+        return json.dumps({"kind": kind, "side": r.side, "spec": d}, sort_keys=True)
     d = asdict(r)
     base = asdict(type(r)(r.family))
     s = {k: x for k, x in d.items() if k == "family" or x != base[k]}
@@ -48,6 +55,20 @@ def lib_id(spec: str) -> str:
     return "V-" + hashlib.sha1(spec.encode()).hexdigest()[:8]
 
 
+def family(kind: str, r) -> str:
+    """Family name; the plans are named after the strategy they come from."""
+    if kind != "plan":
+        return r.family
+    p = r.plan
+    if p.after:
+        return "plan 4 after the retest"
+    if p.confirm:
+        return "plan 5 confirmation"
+    if p.stop == "bands" and r.size[0] > r.size[1] > 0:
+        return "plan 3 scaled"
+    return "plan 2 delayed" if p.at else "plan 1 10:00 fade"
+
+
 def words(kind: str, r, side: str) -> str:
     return m.words(r, side) if kind == "band" else r.words()
 
@@ -61,6 +82,7 @@ class Runner:
         want = set(self.day)
         self.days = [d for d in v.make_days(b[b.index >= pd.Timestamp(start, tz=v.NY)]) if d.day in want]
         self._side: dict = {}
+        self.plans = pl.Table(self.days, mk)
 
     def _one(self, r, s: str):
         if (r, s) not in self._side:
@@ -72,6 +94,8 @@ class Runner:
         if kind == "band":
             x = [self._one(r, s) for s in ("long", "short") if side in (s, "both")]
             return sum(a[0] for a in x), sum(a[1] for a in x)
+        if kind == "plan":
+            return self.plans.run(r)[:2]
         t = [v.run_day(d, r, self.mk) for d in self.days]
         return np.array([sum(q[2] for q in x) for x in t], float), np.array([len(x) for x in t])
 

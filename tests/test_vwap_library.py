@@ -19,7 +19,7 @@ def test_library_file_and_specs_round_trip():
     assert lib.library_id.is_unique and (lib.net_18m > 0).all() and (lib.trades_18m >= 60).all()
     for x in lib.iloc[::400].itertuples():
         kind, r, side = vl.from_spec(x.spec)
-        assert vl.spec_of(kind, r, side) == x.spec and vl.lib_id(x.spec) == x.library_id and vl.words(kind, r, side) == x.rules
+        assert vl.spec_of(kind, r, side) == x.spec and vl.lib_id(x.spec) == x.library_id and vl.family(kind, r) == x.family and vl.words(kind, r, side) == x.rules
 
 
 def test_soft_lock_has_the_three_nq_models_and_they_are_in_the_library():

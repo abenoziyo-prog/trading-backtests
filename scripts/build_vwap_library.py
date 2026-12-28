@@ -2,6 +2,9 @@
 
     python scripts/build_vwap_library.py --bars FILE [FILE ...] --volume-from NQ_FILE [--end 2026-12-23] [--min-trades 60]
 
+ari's five strategies (quant.live.vwap_plans) add one model per rule and direction: the sizes and weekday setting with
+the best profit for its drawdown.
+
 Same rule as scripts/build_library.py: a positive total after costs, one model per distinct list of daily results.
 Writes envs/nq-vwap-library/library.csv.gz (tracked in git, read by scripts/algo_track.py --library).
 
@@ -26,7 +29,31 @@ import algo_vwap as A  # noqa: E402
 import algo_vwap_models as S  # noqa: E402
 from quant.live import vwap_library as L  # noqa: E402
 from quant.live import vwap_models as m  # noqa: E402
+from quant.live import vwap_plans as pl  # noqa: E402
 from quant.live import vwap_retest as v  # noqa: E402
+
+
+_T = None
+
+
+def _best_sizes(q) -> list:
+    """The best profitable size and weekday setting of one plan for each direction, with its results."""
+    t, out = _T.trades(q), []
+    for sd in pl.SIDES:
+        best = None
+        for z in pl.SIZES:
+            for w in pl.SLOWS:
+                r = pl.Sized(q, z, w, sd)
+                x = pl.price(t, r, _T.slow)
+                net = x[0].sum()
+                if net <= 0 or x[1].sum() < _T.min_trades:
+                    continue
+                score = net / max(-A.dd(x[0]), L.DD_FLOOR)
+                if best is None or score > best[0]:
+                    best = score, r, x
+        if best:
+            out.append(best[1:])
+    return out
 
 
 def build(b: pd.DataFrame, end: str, min_trades: int, extra: list, procs: int = 4) -> pd.DataFrame:
@@ -35,6 +62,10 @@ def build(b: pd.DataFrame, end: str, min_trades: int, extra: list, procs: int = 
     S._BARS, S._MK = m.Bars(b, cut[18]), v.NQ
     day = S._BARS.day
     A._D, A._MK = [d for d in v.make_days(b) if d.day in set(day)], v.NQ
+    global _T
+    _T = pl.Table(A._D)
+    _T.min_trades = min_trades
+    Q = [q for k in pl.plans().values() for q in k]
     G, H = m.grid(), v.grid() + extra
     rows, P, C, W = [], [], [], []
     def add(kind, r, side, x):
@@ -46,8 +77,11 @@ def build(b: pd.DataFrame, end: str, min_trades: int, extra: list, procs: int = 
                 add("band", r, side, x)
         for r, x in zip(H, p.imap(A._grid, H, chunksize=16)):
             add("retest", r, r.side, x)
+        for best in p.imap(_best_sizes, Q, chunksize=16):
+            for r, x in best:
+                add("plan", r, r.side, x)
     P = np.stack(P)
-    print(f"{3 * len(G) + len(H):,} settings, {len(P):,} profitable over 18 months with at least {min_trades} trades")
+    print(f"{3 * len(G) + len(H) + len(Q) * len(pl.SIDES) * len(pl.SIZES) * len(pl.SLOWS):,} settings, {len(P):,} profitable over 18 months with at least {min_trades} trades")
     _, first, inv = np.unique(P.round(2), axis=0, return_index=True, return_inverse=True)
     same = np.bincount(inv.ravel())[inv.ravel()]
     keep = np.sort(first)
@@ -59,7 +93,7 @@ def build(b: pd.DataFrame, end: str, min_trades: int, extra: list, procs: int = 
     ratio = net / np.maximum(-dd, L.DD_FLOOR)
     cl, lead = L.cluster(P, ratio)
     spec = [L.spec_of(*rows[i]) for i in keep]
-    lib = pd.DataFrame(dict(library_id=[L.lib_id(s) for s in spec], market="NQ", family=[rows[i][1].family for i in keep], side=[rows[i][2] for i in keep],
+    lib = pd.DataFrame(dict(library_id=[L.lib_id(s) for s in spec], market="NQ", family=[L.family(*rows[i][:2]) for i in keep], side=[rows[i][2] for i in keep],
                             trades_18m=[C[i] for i in keep], win_18m=[round(W[i] / C[i], 3) for i in keep],
                             **{f"net_{n}m": P[:, q[n]].sum(1).round(2) for n in (6, 12, 18)}, t_18m=S.tstats(P).round(2), max_dd_18m=dd.round(2), ratio=ratio.round(2),
                             up_in_every_half_year=np.all([P[:, k].sum(1) > 0 for k in blocks], axis=0), cluster=cl, leader=lead, same_results=same[keep],

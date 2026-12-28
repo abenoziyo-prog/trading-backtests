@@ -1,0 +1,12 @@
+{
+  "name": "algo-soft-lock",
+  "note": "Working copies of promising models, followed every day by scripts/algo_track.py. Soft lock = the settings may still change; when they do, update the settings AND in_sample_through (the last day looked at), and the record restarts.",
+  "models": {
+    "B01942|E07": {
+      "copied_from": "9-day solve 2026-12-14..2026-12-24 (scripts/solve_aggregate.py), best single model",
+      "in_sample_through": "2026-12-24",
+      "settings": {"family": "stack_vwap", "tf": 1, "ma": "ema", "lens": [3, 8, 21], "side": "both", "exit": "vwap",
+                   "stop": "none", "reentry": true, "greek": "asia_l:with"}
+    }
+  }
+}

@@ -14,6 +14,10 @@ reports/algo/track/track_<last day>.csv for Google Sheets:
   DAILY PnL     every day in the ledger x candidate
   TRADES        the last day's trades of every candidate
 Days up to 2026-12-15 are in-sample (the candidates were picked on them); only later days count.
+
+Every run also follows the algo-soft-lock environment (envs/algo-soft-lock/models.json, quant.live.soft_lock): its own
+ledger.csv, scorecard and trades in reports/algo/algo-soft-lock/. Those models read price only, so they are recorded
+even when a day has no greeks.
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ from quant.live import algo_track as at  # noqa: E402
 from quant.live import algo_twoday as tw  # noqa: E402
 from quant.live import levels as lv  # noqa: E402
 from quant.live import model_library as ml  # noqa: E402
+from quant.live import soft_lock as sl  # noqa: E402
 from algo_two_day import write_sections  # noqa: E402
 
 
@@ -78,9 +83,10 @@ def main(argv=None) -> int:
             greeks[d] = g if g is not None and len(g) else None
             print(f"{d}: greeks {'NONE (charm and greek filters cannot trigger)' if greeks[d] is None else f'{len(greeks[d])} minutes'}")
         missing = [d for d in days if greeks[d] is None or "charm" not in greeks[d]]
+        track_soft_lock(days, bars, costs, ROOT / "reports" / "algo" / sl.NAME if not a.out else Path(a.out) / sl.NAME)
         if missing and not a.allow_no_greeks:
             print(f"no greeks (or no charm) under {root} for {', '.join(missing)}: the charm and greek candidates would "
-                  "just copy their base settings, so nothing was written. Check --root (usually "
+                  "just copy their base settings, so only the soft-lock set was written. Check --root (usually "
                   "data/schwab/gex_cloud/rec, after scripts/pull_from_vm.sh), or pass --allow-no-greeks.")
             return 1
     for d in days:                         # the price levels (flip, walls, PDH/PDL, Asia/London...) for the level models
@@ -145,6 +151,34 @@ def main(argv=None) -> int:
     if a.library:
         return track_library(a, days, bars, greeks, costs, out)
     return 0
+
+
+def track_soft_lock(days, bars, costs, out) -> None:
+    """The algo-soft-lock models on `days`: ledger.csv, scorecard.csv and trades_<last day>.csv in `out`."""
+    env = sl.load()
+    models = {k: e["model"] for k, e in env.items()}
+    levels = {d: lv.frame(bars[d], d, None) for d in days}
+    runs = tw.run_days(days, bars, levels, models, costs)
+    new, trades = [], []
+    for d in days:
+        eq = tw.equity({d: runs[d]}, list(models), costs)
+        cash = bars[d][bars[d].index > pd.Timestamp(d, tz=am.NY) + pd.Timedelta(hours=9, minutes=30)]
+        hold = (cash.close.iloc[-1] - cash.open.iloc[0] - 2 * costs.slip_pts) * am.POINT - 2 * costs.commission
+        new.append(sl.day_rows(d, runs[d]["res"], tw.equity_stats(eq, list(models)), env, float(hold)))
+        if len(runs[d]["trades"]):
+            trades.append(runs[d]["trades"])
+    out.mkdir(parents=True, exist_ok=True)
+    lp = out / "ledger.csv"
+    ledger = sl.merge_ledger(pd.read_csv(lp) if lp.exists() else None, pd.concat(new, ignore_index=True))
+    ledger.to_csv(lp, index=False)
+    sc = sl.scorecard(ledger, env)
+    sc.to_csv(out / "scorecard.csv", index=False)
+    if trades:
+        pd.concat(trades, ignore_index=True).to_csv(out / f"trades_{days[-1]}.csv", index=False)
+    print(f"\n{sl.NAME}:")
+    print(ledger[ledger.day.isin(days)].to_string(index=False))
+    print(sc.to_string(index=False))
+    print(f"files: {out}\n")
 
 
 def track_library(a, days, bars, greeks, costs, out) -> int:

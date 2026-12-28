@@ -156,8 +156,9 @@ def signal(w: View, r: Spec) -> tuple[np.ndarray, np.ndarray]:
     return ok & t & w.up[r.ema], base - r.stop * w.sd
 
 
-def run_side(w: View, r: Spec, mk: Market, cap: int = 2) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(net $ per day, trades per day, wins per day) of the long rule on this view."""
+def run_side(w: View, r: Spec, mk: Market, cap: int = 2, log: list | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(net $ per day, trades per day, wins per day) of the long rule on this view. `log` collects one row per trade:
+    day index, entry bar, exit bar, side, entry price, risk in points, net $."""
     sig, stopm = signal(w, r)
     a, b = WINDOWS[r.window]
     sig = sig.copy()
@@ -202,6 +203,8 @@ def run_side(w: View, r: Spec, mk: Market, cap: int = 2) -> tuple[np.ndarray, np
                       np.where((jt < N) & (jt < jx), np.maximum(tg[k, j], oj), np.where(jx < N, oj - mk.tick, c[k, N - 1] - mk.tick)))
         usd = np.where(good, (px - e) * mk.point - 2 * mk.commission, 0.0)
         np.add.at(pnl, rows, usd)
+        if log is not None:
+            log.append(np.column_stack([rows, i + 1, j, np.full(len(rows), w.s), e * w.s, e - stop, usd])[good])
         np.add.at(cnt, rows, good.astype(int))
         np.add.at(win, rows, usd > 0)
         cur[rows] = np.where(good, j, i + 1)

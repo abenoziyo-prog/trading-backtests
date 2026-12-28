@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import sys
 from dataclasses import asdict
-from multiprocessing import Pool
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +31,7 @@ from quant.live import levels as lv  # noqa: E402
 from quant.live import soft_lock as sl  # noqa: E402
 from quant.live import vwap_retest as v  # noqa: E402
 
+FORK = get_context("fork")          # the workers read the bars from this process; macOS would start them empty
 ARTICLE = ("2025-12-26", "2026-12-24")
 _D: list = []
 _B: pd.DataFrame | None = None
@@ -119,7 +120,7 @@ def _b1942(day: str):
 
 def b01942(days: list[str], pool_n: int, mk: v.Market) -> pd.DataFrame:
     """B01942|E07's trades on these bars, re-priced for the market, with the article's conditions at each entry."""
-    with Pool(pool_n) as p:
+    with FORK.Pool(pool_n) as p:
         out = [x for x in p.map(_b1942, days, chunksize=8) if x is not None]
     t = pd.concat(out, ignore_index=True)
     t["usd"] = t.pts * mk.point - 2 * mk.commission
@@ -173,7 +174,7 @@ def main(argv=None) -> int:
           f"(over 1x on {np.mean(aw[:, 0] > 1):.0%}); VWAP was then a median {np.median(aw[:, 1]):.2f}x that distance away")
 
     G = v.grid()
-    with Pool(a.procs) as p:
+    with FORK.Pool(a.procs) as p:
         res = p.map(_grid, G, chunksize=16)
     P, C = np.stack([r[0] for r in res]), np.stack([r[1] for r in res])
     wins = np.array([r[2] for r in res])

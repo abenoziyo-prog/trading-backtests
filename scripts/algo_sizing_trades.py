@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from multiprocessing import Pool
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +27,7 @@ from quant.live import day_models as dm  # noqa: E402
 from quant.live import levels as lv  # noqa: E402
 from quant.live import model_library as ml  # noqa: E402
 
+FORK = get_context("fork")          # the workers read the bars from this process; macOS would start them empty
 NY = am.NY
 DATA = ROOT / "data" / "free"
 WARM = pd.Timedelta(days=6)           # calendar days of earlier bars: MA warm-up and the prior session's levels
@@ -118,7 +119,7 @@ def _day(day: str):
 def run(b: pd.DataFrame, days: list[str], ms: dict, procs: int = 4) -> tuple[pd.DataFrame, pd.DataFrame]:
     global _B, _M
     _B, _M = b, ms
-    with Pool(procs) as p:                                  # forked: the workers share the bars
+    with FORK.Pool(procs) as p:                                  # forked: the workers share the bars
         out = p.map(_day, days, chunksize=4)
     return pd.DataFrame([i for i, _ in out]), pd.concat([t for _, t in out if t is not None], ignore_index=True)
 

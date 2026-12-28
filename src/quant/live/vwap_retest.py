@@ -230,6 +230,8 @@ def stats(days: list[Day]) -> dict:
 def coin_flip_rate(days: list[Day], reps: int = 40, seed: int = 0) -> float:
     """How often VWAP would be retested if every minute after 10:00 went up or down at random: each bar keeps its size
     and shape but is mirrored on a coin flip. Volume is kept, so VWAP is rebuilt on the random path."""
+    if not days:
+        return float("nan")
     rng, n = np.random.default_rng(seed), 0
     for d in days:
         base = np.r_[d.o[0], d.c[:-1]]

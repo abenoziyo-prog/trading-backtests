@@ -164,6 +164,8 @@ def report(days, end: str, out: Path):
         print("equal mix: before {:,.0f}; then 6 / 12 / 18 months ".format(mix[W["before"]].sum()) + " / ".join(f"{mix[W[n]].sum():,.0f}" for n in ("6m", "12m", "18m")) + f", drawdown {A.dd(mix[W['18m']]):,.0f}")
         show("best in both periods: lower of the two t values", top(S, np.minimum(ts["before"], ts["18m"]), ok & (R["before"][2] >= 200), day > "", 10))
         walk(S, day, W)
+        check(S, day, W, R, ok)
+    named(S, day, W)
     rng = np.random.default_rng(0)
     q, null = W["18m"], []
     root = np.sqrt(np.maximum(R["18m"][1], 1.0))
@@ -173,6 +175,52 @@ def report(days, end: str, out: Path):
         null.append((s / root)[ok].max())
     best = float((R["18m"][0] / root)[ok].max())
     print(f"\nluck check over all settings: best {best:.2f}; with no edge the best reaches a median {np.median(null):.2f}, 95th pct {np.quantile(null, .95):.2f}; p = {np.mean(np.array(null) >= best):.2f}")
+
+
+FADE_THEN_JOIN = [  # good on both periods; named for the report
+    ((0, "now", "or0.5", "half", "10:30", True), ("above", ">=0.5", "with", "narrow", "any")),
+    ((0, "now", "none", "past", "10:30", True), ("above", "any", "any", "narrow", "stretching")),
+    ((5, "now", "or1", "far", "10:30", True), ("both", "1-2", "any", "narrow", "any")),
+]
+
+
+def check(S: Search, day: np.ndarray, W: dict, R: dict, ok: np.ndarray, reps: int = 60) -> None:
+    """Is "good before AND in the 18 months" more than the best of many tries, and do the neighbours agree?"""
+    a, b = W["before"], W["18m"]
+    both = ok & (R["before"][2] >= 200)
+    r1, r2 = (np.sqrt(np.maximum(R[n][1], 1.0)) for n in ("before", "18m"))
+    best, rng, null = float(np.minimum(R["before"][0] / r1, R["18m"][0] / r2)[both].max()), np.random.default_rng(1), []
+    n_real, n_null = int((both & (R["before"][0] > r1) & (R["18m"][0] > r2)).sum()), []
+    for _ in range(reps):
+        f = rng.choice(np.float32([-1, 1]), len(day))[:, None]
+        x, y = (np.concatenate([P[:, q] @ (F[q] * f[q]) for P, _, F in S.G]) for q in (a, b))
+        x, y = x / r1, y / r2
+        null.append(np.minimum(x, y)[both].max()); n_null.append(int((both & (x > 1) & (y > 1)).sum()))
+    print(f"\nluck check, good in both periods: best lower t {best:.2f}; with no edge median {np.median(null):.2f}, 95th pct {np.quantile(null, .95):.2f}; p = {np.mean(np.array(null) >= best):.2f}")
+    print(f"settings with t above 1 in both periods: {n_real:,}; with no edge median {np.median(n_null):,.0f}, 95th pct {np.quantile(n_null, .95):,.0f}; p = {np.mean(np.array(n_null) >= n_real):.2f}")
+    M, F = pd.DataFrame(S.meta, columns=["at", "entry", "stop", "target", "end", "flip"]), pd.DataFrame(t.FILTERS, columns=["side", "z", "slope", "range", "last5"])
+    rows = []
+    for side in t.SIDE:
+        for rg in t.RANGE:
+            for en in ("10:30", "11:00", "12:00"):
+                for fl in (False, True):
+                    k = ((M.end == en) & (M.flip == fl) & M.entry.isin(["now", "turn"])).to_numpy()[:, None] & ((F.side == side) & (F.range == rg)).to_numpy()[None] & both
+                    if k.any():
+                        x, y = R["before"][0][k], R["18m"][0][k]
+                        rows.append({"side": side, "range": rg, "end": en, "then join": fl, "settings": int(k.sum()), "up_before": (x > 0).mean(), "up_18m": (y > 0).mean(), "up_both": ((x > 0) & (y > 0)).mean(), "median_before": np.median(x), "median_18m": np.median(y)})
+    print(pd.DataFrame(rows).round(2).to_string(index=False))
+
+
+def named(S: Search, day: np.ndarray, W: dict) -> None:
+    yr = np.array([d[:4] for d in day])
+    for meta, flt in FADE_THEN_JOIN:
+        i, j = S.meta.index(meta), t.FILTERS.index(flt)
+        x = S.days(i, j)
+        on = x != 0
+        q = W["18m"]
+        print(f"\n{S.words(i, j)}\n  trades 18m {int((on & q).sum())}, win {(x[q] > 0).sum() / max((on & q).sum(), 1):.0%}, " + ", ".join(f"{n} {x[k].sum():,.0f}" for n, k in W.items()) +
+              f", drawdown 18m {A.dd(x[q]):,.0f}, all {A.dd(x):,.0f}, worst day {x.min():,.0f}, avg win {x[on & q & (x > 0)].mean():,.0f}, avg loss {x[on & q & (x < 0)].mean():,.0f}, without best 5 days 18m {np.sort(x[q])[:-5].sum():,.0f}")
+        print("  by year " + ", ".join(f"{y} {x[yr == y].sum():,.0f} ({int(on[yr == y].sum())})" for y in np.unique(yr)))
 
 
 def walk(S: Search, day: np.ndarray, W: dict) -> None:

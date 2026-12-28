@@ -61,6 +61,29 @@ def test_book_flags_changed_and_vanished_trades():
     assert p.by_model(book).loc["X", "net"] == 20.0 and "Y" not in p.by_model(book).index
 
 
+def test_summary_and_page_show_live_trades_only():
+    day, t = "2026-12-16", pd.Timestamp("2026-12-16 10:05", tz=p.NY)
+    row = dict(market="NQ", model="X", entry_bar=30, side="long", size=1.0, entry=100.0, exit_bar=33, exit=101.0, usd=1234.0, open=False, why="")
+    book, _ = p.update(None, pd.DataFrame([row, {**row, "entry_bar": 5, "exit_bar": 9, "usd": 777.0}]), {"NQ": 35}, t, day)
+    for f in (p.summary, p.page):
+        text = f(book, {"Soft locks": ["X", "Z"]}, {"G": ("X",)}, "head <b>", {"X": "it's"})
+        assert "+$1,234" in text and "no trades yet" in text and "+$2,011" not in text
+    assert "head &lt;b&gt;" in text
+
+
+def test_cron_start_stops_at_once_outside_a_session(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    sp = importlib.util.spec_from_file_location("algo_paper_script", Path(__file__).resolve().parents[1] / "scripts" / "algo_paper.py")
+    s = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(s)
+    t = lambda x: pd.Timestamp(x, tz=p.NY)
+    assert not s.nothing_today(tmp_path, t("2026-12-28 09:25")) and not s.nothing_today(tmp_path, t("2026-12-28 16:30"))
+    assert all(s.nothing_today(tmp_path, t(x)) for x in ("2026-12-28 09:00", "2026-12-28 17:05", "2026-12-27 12:00"))
+    pd.DataFrame({"day": ["2026-12-28"]}).to_csv(tmp_path / "ledger.csv")
+    assert s.nothing_today(tmp_path, t("2026-12-28 16:10")) and not s.nothing_today(tmp_path, t("2026-12-29 10:00"))
+
+
 def test_no_order_code():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]

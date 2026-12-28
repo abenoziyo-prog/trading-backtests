@@ -207,3 +207,38 @@ def summary(book: pd.DataFrame, sets: dict, groups: dict, head: str, words: dict
         o = (k.net + k.open_usd).sort_values(ascending=False)
         out += ["", "Ten best today (chosen after the fact)"] + [line(i, k.loc[i]) + f"  {words.get(i, '')[:90]}" for i in o.index[:10]]
     return "\n".join(out) + "\n"
+
+
+def page(book: pd.DataFrame, sets: dict, groups: dict, head: str, words: dict) -> str:
+    """The session as one web page that reloads itself every 30 seconds."""
+    from html import escape
+    k, usd = by_model(book), lambda x: f"{'-' if x < 0 else '+'}${abs(x):,.0f}"
+    money = lambda x: f"<td class='{'up' if x > 0 else 'dn' if x < 0 else ''}'>{usd(x)}</td>"
+    top = "<tr><th>Model<th>Trades<th>Wins<th>Long<th>Closed<th>Open now<th>Total<th>Drawdown</tr>"
+
+    def line(name, r, note=""):
+        n = f"<td title='{escape(note, quote=True)}'>{escape(name)}</td>"
+        if r is None:
+            return f"<tr>{n}<td colspan=7 class=no>no trades yet</td></tr>"
+        return f"<tr>{n}<td>{int(r.trades)}</td><td>{int(r.wins)}</td><td>{int(r.longs)}</td>{money(r.net)}{money(r.open_usd)}{money(r.net + r.open_usd)}{money(r.dd)}</tr>"
+
+    def group(g, ids):
+        z = by_model(book[book.model.isin(ids)].assign(model=g))
+        return line(g, z.iloc[0] if len(z) else None, " + ".join(ids))
+    lib = ""
+    for name, ids in sets.items():
+        t = (k.net + k.open_usd).reindex([i for i in ids if i in k.index])
+        lib += f"<tr><td>{escape(name)}</td><td>{len(t):,} of {len(ids):,}</td>" + (f"<td>{int((t > 0).sum()):,}</td>{money(t.median())}{money(t.max())}{money(t.min())}</tr>" if len(t) else "<td colspan=4 class=no>no trades yet</td></tr>")
+    best = (k.net + k.open_usd).sort_values(ascending=False).index[:15]
+    live = book[(book.status != "withdrawn") & book.live.astype(bool)]
+    return ("<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=30><meta name=viewport content='width=device-width'><title>Paper engine</title><style>"
+            ":root{color-scheme:light dark}body{font:14px/1.5 system-ui;margin:24px auto;max-width:900px;padding:0 16px}h1{font-size:20px;margin:0}h2{font-size:15px;margin:26px 0 6px}"
+            "div{overflow-x:auto}table{border-collapse:collapse;width:100%}td,th{padding:4px 10px 4px 0;text-align:right;border-bottom:1px solid #8883;font-variant-numeric:tabular-nums;white-space:nowrap}"
+            "td:first-child,th:first-child{text-align:left}th{font-weight:500;opacity:.65}.up{color:light-dark(#127a3d,#5fd08a)}.dn{color:light-dark(#b3261e,#ff8a80)}.no{opacity:.55}p{margin:4px 0}</style>"
+            f"<h1>Paper engine</h1><p>{escape(head)}</p><p>{len(live):,} trades followed live, {int((live.status == 'open').sum()):,} open. "
+            f"{int((book.status != 'withdrawn').sum()) - len(live):,} trades were found too late and are not counted. Simulated fills, no orders. "
+            "<a href=paper_trades.csv>Trades (CSV)</a></p>"
+            f"<h2>Combinations, one contract per member</h2><div><table>{top}{''.join(group(g, i) for g, i in groups.items())}</table></div>"
+            f"<h2>Soft locks</h2><div><table>{top}{''.join(line(i, k.loc[i] if i in k.index else None, words.get(i, '')) for i in sets.get('Soft locks', []))}</table></div>"
+            f"<h2>Libraries</h2><div><table><tr><th>Set<th>Models traded<th>Ahead<th>Median<th>Best<th>Worst</tr>{lib}</table></div>"
+            f"<h2>Best today, chosen after the fact</h2><div><table>{top}{''.join(line(i, k.loc[i], words.get(i, '')) for i in best)}</table></div>")

@@ -13,26 +13,35 @@ def _bars(start, closes, spread=0.5):
     return pd.DataFrame({"open": o, "high": np.maximum(o, c) + spread, "low": np.minimum(o, c) - spread, "close": c}, index=idx)
 
 
+def _sim(o, h, l, c, stop, t1, t2, trig=-1.0, off=0.0, tf=1, start=1, limit=False):
+    a = [np.array(x, float) for x in (o, h, l, c)]
+    return E.sim(*a, np.arange(len(o)), start, len(o), 1, 100.0, stop, t1, t2, trig, off, tf, 0.25, limit)
+
+
 def test_stop_beats_target_in_same_bar():
-    o = h = l = c = None
-    o = np.array([100.0, 100.0]); h = np.array([100.5, 110.0]); l = np.array([99.5, 90.0]); c = np.array([100.0, 100.0])
-    p1, p2, _, code = E.sim(o, h, l, c, 1, 2, 1, 100.0, 100.0, 10.0, 0.5, 0.0, 0.5, -1.0, 0.0, 0.25, False)
+    p1, _, _, code = _sim([100, 100], [100.5, 110], [99.5, 90], [100, 100], 95.0, 105.0, 105.0)
     assert code == 1 and p1 == -5.25
 
 
-def test_breakeven_then_back_to_entry():
-    o = np.array([100.0, 100.0, 104.0]); h = np.array([100.0, 104.0, 104.0]); l = np.array([100.0, 100.0, 99.0])
-    c = np.array([100.0, 104.0, 99.0])
-    # target 100% (110) never hit; 30% run (103) moves the stop to entry; next bar trades through entry
-    p1, _, _, code = E.sim(o, h, l, c, 1, 3, 1, 100.0, 100.0, 10.0, 1.0, 0.0, 0.5, 0.3, 0.0, 0.25, False)
+def test_breakeven_trigger_is_a_share_of_the_target_distance():
+    # target 5 points away: 50% = 2.5 points. The run to 103 arms the stop at entry, the next bar trades through it
+    bars = ([100, 100, 103], [100, 103, 103], [100, 100, 99], [100, 103, 99])
+    p1, _, _, code = _sim(*bars, 90.0, 105.0, 105.0, trig=.5)
     assert code == 1 and p1 == -0.25
+    assert _sim(*bars, 90.0, 105.0, 105.0, trig=.7)[3] == 3               # 3.5 points never reached
+    assert _sim(*bars, 90.0, 105.0, 105.0, trig=.5, off=.2)[0] == 0.75    # stop at entry + 1 point, minus a tick
 
 
-def test_two_targets_and_session_end():
-    o = np.array([100.0, 100.0, 103.0]); h = np.array([100.0, 103.5, 104.0]); l = np.array([100.0, 99.5, 102.0])
-    c = np.array([100.0, 103.0, 103.0])
-    p1, p2, _, code = E.sim(o, h, l, c, 1, 3, 1, 100.0, 100.0, 10.0, 0.3, 2.0, 0.5, -1.0, 0.0, 0.25, False)
-    assert code == 3 and p1 == 2.75 and p2 == 2.75      # leg 1 at 103 - tick, leg 2 out at the last close - tick
+def test_breakeven_waits_for_the_candle_to_end():
+    # 2-minute candles: minute 2 reaches the trigger, minute 3 (same candle) dips below entry: still in the trade
+    p1, _, _, code = _sim([100, 100, 103, 101], [100, 100, 103, 101], [100, 100, 99, 101], [100, 100, 101, 101], 90.0, 105.0, 105.0,
+                          trig=.5, tf=4)
+    assert code == 3 and p1 == 0.75
+
+
+def test_targets_have_no_slippage_and_session_end_does():
+    p1, p2, _, code = _sim([100, 100, 103], [100, 103.5, 104], [100, 99.5, 102], [100, 103, 103], 95.0, 103.0, 120.0)
+    assert code == 4 and p1 == 3.0 and p2 == 2.75
 
 
 def test_asia_session_dated_by_end_day():
@@ -66,6 +75,55 @@ def test_run_and_spec_roundtrip():
     assert len(tr) == 1 and tr.exit.iloc[0] == "target" and tr.side.iloc[0] == 1
     assert E.Spec.from_json(json.dumps(s.__dict__)) == s
     assert len(E.TEMPLATES) == 7
+    for t in E.TEMPLATES.values():
+        assert E.Spec.from_json(json.dumps(t.__dict__)) == t
+
+
+def test_dollar_cap_pulls_the_stop_in_and_keeps_the_trade():
+    closes = [100, 101, 99, 100, 100] + [100.2] * 5 + [100.4, 100.6, 100.8, 101.0, 102.0] + [101.0] * 375
+    b = _bars("2026-03-03 09:30", closes)
+    s = E.Spec("ES", "ny", "orb", or_min=5, tf=5, tp1=1.0, sl=1.0, max_risk_usd=50)
+    tr = E.run(b, s)
+    assert len(tr) == 1 and tr.stop_pts.iloc[0] == 1.0 and tr.exit.iloc[0] == "stop"
+
+
+def _ib_day(after):
+    return _bars("2026-03-03 09:30", [100, 104, 96, 100] + [100] * 11 + after + [after[-1]] * (375 - len(after)), spread=0.0)
+
+
+def test_ib_enters_on_the_pullback_inside_the_range():
+    # balance 96-104 (R 8). Breaks to 105, falls back to 100, then runs to 113
+    b = _ib_day([105, 105, 105, 105, 105, 102, 100, 100, 104, 113])
+    s = E.Spec("ES", "ny", "ib", ib_min=15, tf=5, ext=.25, sl=.75, tp1=.25, tp2=1.0, contracts=2)
+    tr = E.run(b, s)
+    assert len(tr) == 1 and tr.entry.iloc[0] == 102.0 and tr.stop_pts.iloc[0] == 4.0
+    assert tr.usd.iloc[0] == (4 + 10) * 50 - 4                     # targets 106 and 112, measured from the edge at 104
+    assert E.run(_ib_day([105] * 10), s).empty                     # no pullback, no trade
+
+
+def test_ib_order_is_cancelled_when_target_1_trades_first():
+    b = _ib_day([107, 107, 107, 107, 107, 102, 100, 100, 104, 113])
+    kw = dict(ib_min=15, tf=5, ext=.25, sl=.75, tp1=.25, tp2=1.0, contracts=2)
+    assert len(E.run(b, E.Spec("ES", "ny", "ib", **kw))) == 1
+    assert E.run(b, E.Spec("ES", "ny", "ib", cancel_at_tp1=True, **kw)).empty
+
+
+def test_grids_agree_with_run():
+    rng = np.random.default_rng(0)
+    b = pd.concat([_bars(f"2026-03-{d:02d} 09:30", 100 + np.cumsum(rng.normal(0, .5, 390))) for d in (3, 4, 5, 6)])
+    ss, el = E.sessions(b, "ny"), E.minutes(b, "ny")
+    a = [b[k].values.astype(float) for k in ("open", "high", "low", "close")]
+    e = E.ib_breaks(b, ss, 30, 5, "ny")
+    pts, when = E.ib_grid(*a, el, e.br1.values.astype(np.int64), e.st1.values.astype(np.int64), e.i1.values.astype(np.int64),
+                          np.ones(len(e), np.int64), e.orh.values.astype(float), e.R.values.astype(float), .2, False, 5, .25,
+                          np.array([[.25, .7, .85, .5, 0.0]]))
+    tr = E.run(b, E.Spec("ES", "ny", "ib", mode="long_any", ib_min=30, ext=.2, sl=.85, tp1=.25, tp2=.7, be_trigger=.5, be_offset=0.0, contracts=2))
+    assert len(tr) == (when < 1e9).sum() and np.isclose(tr.usd.sum(), pts.sum() * 50 - 4 * len(tr))
+    e = E.orb_entries(b, ss, 15, 5, .25, "ny")
+    pts = E.orb_grid(*a, el, e.st1.values.astype(np.int64), e.i1.values.astype(np.int64), np.ones(len(e), np.int64), e.px1.fillna(0).values,
+                     e.R.values.astype(float), 5, .25, np.array([[.5, 1.0, .5, .25]]))
+    tr = E.run(b, E.Spec("ES", "ny", "orb", mode="long_any", or_min=15, tp1=.5, sl=1.0, be_trigger=.5, be_offset=.25))
+    assert np.isclose(tr.usd.sum(), pts.sum() * 50 - 2 * len(tr))
 
 
 def test_library_specs_load():

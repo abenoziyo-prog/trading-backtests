@@ -1,24 +1,26 @@
-"""Edgeful-style session breakout models on ES / NQ: opening range breakout (ORB) and initial balance (IB) breakouts in
+"""Edgeful session breakout models on ES / NQ: opening range breakout (ORB) and initial balance (IB) pullback entries in
 the Asia (19:00-04:00 ET), London (03:00-11:00) and New York (09:30-16:00) sessions.
 
-Bars: 1-minute OHLC in New York time, indexed by bar OPEN time (Dukascopy S&P 500 / Nasdaq 100 CFD candles,
-USA500IDXUSD / USATECHIDXUSD, are the 24-hour proxy for ES / NQ; checked against real futures bars in
-scripts/edgeful_orb.py --check). One trade per session at most.
+The rules follow Edgeful's help pages (ORB algo, IB algo, algo optimizer) and were checked trade by trade against the
+equity curves printed on the seven template pages (Jun 17 - Dec 17 2026).
 
-ORB: the range is the first `or_min` minutes of the session. Candles of `tf` minutes are built from the session start; the
-first candle that starts at or after the end of the range and CLOSES outside it is a break. Entry at that close plus one
-tick. Target / stop are fractions of the range height R measured from the entry (ref="entry") or from the broken range
-edge (ref="edge").
-IB: the balance is the first `ib_min` minutes. A stop order `ext` x R beyond the edge fills on the first 1-minute bar
-that touches it (at the level, or the bar's open if it gapped through, plus one tick), until the cutoff. Two contracts:
-one leaves at target 1, the other at target 2.
+Bars: 1-minute OHLC in New York time, indexed by bar OPEN time (Dukascopy S&P 500 / Nasdaq 100 CFD candles,
+USA500IDXUSD / USATECHIDXUSD, are the 24-hour proxy for ES / NQ). One trade per session at most.
+
+ORB: the range is the first `or_min` minutes. The first `tf`-minute candle that CLOSES outside it is a break; entry at
+that close plus one tick. Target and stop are fractions of the range height R measured from the ENTRY.
+IB: the balance is the first `ib_min` minutes. A break is a wick beyond the edge (seen when the `tf` candle ends). Then a
+limit order waits `ext` x R back INSIDE the range; the stop sits `sl` x R inside the range (sl > ext, 1 = the other
+edge); targets are tp1 / tp2 x R beyond the broken edge. Fills until the cutoff; with `cancel_at_tp1` the order is
+dropped when price reaches target 1 first.
+Breakeven: the trigger is a share of the distance from entry to target 1, judged when a `tf` candle ends on that candle's
+extremes; the stop then moves to entry + be_offset x that same distance.
+max_risk_usd caps the loss of the whole position: the stop is pulled in, the trade is not skipped.
 Modes: both_first (trade the first break), long_first / short_first (only when the first break is that way),
 long_any / short_any (the first break that way, whatever came before).
-Exits on 1-minute bars: stop is checked before targets in the same bar (on an IB entry bar only the stop counts);
-breakeven moves the stop to entry + be_offset x R from the bar after price ran be_trigger x R in favour
-(be_trigger "tp1": once target 1 is reached); anything open leaves at the session's last close minus one tick.
-Costs: one tick slippage on every fill (target fills included) and $1 commission per contract per side, as on the
-Edgeful pages. Asia sessions are dated by the day they END (CME trade date); that matched the Edgeful trade counts.
+Exits on 1-minute bars, stop before targets in the same bar; what is open leaves at the session's last close.
+Costs: one tick on market and stop fills (none on limit fills) and $1 per contract per side, as Edgeful charges them.
+Asia sessions are dated by the day they END (CME trade date).
 """
 from __future__ import annotations
 
@@ -49,32 +51,28 @@ class Spec:
     market: str
     session: str
     kind: str                     # "orb" | "ib"
-    tp1: float
-    sl: float
+    tp1: float = 0.0
+    sl: float = 0.0
     mode: str = "both_first"
     or_min: int = 15
     tf: int = 5
-    ref: str = "entry"
     ib_min: int = 60
-    ext: float = 0.0
+    ext: float = 0.0              # IB: depth of the pullback entry inside the range
     tp2: float | None = None
-    be_trigger: float | str | None = None
-    be_offset: float | None = None
-    max_range_pct: float | None = None
-    cutoff_after_ib: int | None = None
+    be_trigger: float | None = None      # share of the distance entry -> target 1
+    be_offset: float | None = None       # new stop = entry + this share of the same distance
+    max_range_pct: float | None = None   # skip ranges of this % of price or more
+    cutoff_min: int | None = None        # IB: no fills from this many minutes after the session start
+    cancel_at_tp1: bool = False
     contracts: int = 1
-    # Edgeful per-weekday settings: {"Mon": "short", "Tue": "both", ...}; days not listed are not traded
-    weekdays: dict | None = field(default=None, hash=False, compare=False)
-    weekday_cutoff_min: dict | None = field(default=None, hash=False, compare=False)   # minutes after session start
-    no_be_days: tuple = ()
     max_risk_usd: float | None = None
+    # per-weekday settings: {"Mon": {"side": "short", "tp1": .5, ...}}; days not listed are not traded
+    days: dict | None = field(default=None, hash=False, compare=False)
 
     @staticmethod
     def from_json(s: str | dict) -> "Spec":
         d = json.loads(s) if isinstance(s, str) else dict(s)
         d = {k: v for k, v in d.items() if k in Spec.__dataclass_fields__}
-        if "no_be_days" in d:
-            d["no_be_days"] = tuple(d["no_be_days"])
         return Spec(**d)
 
 
@@ -111,6 +109,7 @@ def _elapsed(b, i0, i1, sess):
 
 
 def orb_entries(b: pd.DataFrame, ss: list, or_min: int, tf: int, tick: float, sess: str) -> pd.DataFrame:
+    """Per session: range and, for each side (1 / -1), first bar after the break candle (st), its minute (t), entry price (px)."""
     h, l, c = b.high.values, b.low.values, b.close.values
     rows = []
     for day, wd, i0, i1 in ss:
@@ -141,199 +140,202 @@ def orb_entries(b: pd.DataFrame, ss: list, or_min: int, tf: int, tick: float, se
     return pd.DataFrame(rows)
 
 
-
-def ib_entries(b: pd.DataFrame, ss: list, ib_min: int, ext: float, tick: float, sess: str, cutoff_el: int = 10 ** 6) -> pd.DataFrame:
-    o, h, l = b.open.values, b.high.values, b.low.values
+def ib_breaks(b: pd.DataFrame, ss: list, ib_min: int, tf: int, sess: str) -> pd.DataFrame:
+    """Per session: range and, for each side, the 1-minute bar whose wick first breaks the edge (br), its minute (t) and
+    the first bar after the tf candle it belongs to (st), from which a pullback order can fill."""
+    h, l = b.high.values, b.low.values
     rows = []
     for day, wd, i0, i1 in ss:
         el = _elapsed(b, i0, i1, sess)
         if el is None:
             continue
-        ibm = el < ib_min
-        if ibm.sum() < ib_min * 0.6:
+        n = int((el < ib_min).sum())
+        if n < ib_min * 0.6:
             continue
-        ibh, ibl = h[i0:i1][ibm].max(), l[i0:i1][ibm].min()
+        ibh, ibl = h[i0:i0 + n].max(), l[i0:i0 + n].min()
         if ibh <= ibl:
             continue
-        R = ibh - ibl
-        up, dn = ibh + ext * R, ibl - ext * R
-        rec = {"day": day, "wd": wd, "orh": ibh, "orl": ibl, "R": R, "mid": (ibh + ibl) / 2, "i1": i1,
-               "st1": -1, "st-1": -1, "t1": 1e9, "t-1": 1e9, "px1": np.nan, "px-1": np.nan, "ref1": np.nan, "ref-1": np.nan}
-        for e in range(len(el)):
-            if el[e] < ib_min:
-                continue
-            if el[e] >= cutoff_el:
-                break
-            k = i0 + e
-            if rec["st1"] < 0 and h[k] >= up:
-                rec.update({"st1": k, "px1": max(up, o[k]) + tick, "ref1": up, "t1": el[e]})
-            if rec["st-1"] < 0 and l[k] <= dn:
-                rec.update({"st-1": k, "px-1": min(dn, o[k]) - tick, "ref-1": dn, "t-1": el[e]})
-            if rec["st1"] >= 0 and rec["st-1"] >= 0:
-                break
+        rec = {"day": day, "wd": wd, "orh": ibh, "orl": ibl, "R": ibh - ibl, "mid": (ibh + ibl) / 2, "i1": i1}
+        g = el // tf
+        for side, hit in ((1, np.flatnonzero(h[i0 + n:i1] > ibh)), (-1, np.flatnonzero(l[i0 + n:i1] < ibl))):
+            e = n + hit[0] if len(hit) else -1
+            rec.update({f"br{side}": i0 + e if e >= 0 else -1, f"t{side}": el[e] if e >= 0 else 1e9,
+                        f"st{side}": i0 + int(np.searchsorted(g, g[e], "right")) if e >= 0 else -1})
         rows.append(rec)
     return pd.DataFrame(rows)
 
 
 @njit(cache=True)
-def sim(o, h, l, c, start, end, side, entry, ref, R, tp1, tp2, sl, trig, off, tick, stop_only_first):
-    """Exit of one trade. tp/sl/trig/off are fractions of R; tp/sl from `ref`, breakeven from `entry`.
-    trig < 0: no breakeven. tp2 <= 0: both legs use tp1. Returns (points leg 1, points leg 2, bars, code 1 stop / 2 targets / 3 close)."""
+def ib_fill(o, h, l, el, br, st, end, s, lev, t1, cancel):
+    """First bar from st whose range reaches the pullback level; -1 when never (or target 1 traded first, with cancel)."""
+    if cancel:
+        for i in range(br, min(st, end)):
+            if (s > 0 and h[i] >= t1) or (s < 0 and l[i] <= t1):
+                return -1
+    for i in range(st, end):
+        if (s > 0 and l[i] <= lev) or (s < 0 and h[i] >= lev):
+            return i
+        if cancel and ((s > 0 and h[i] >= t1) or (s < 0 and l[i] <= t1)):
+            return -1
+    return -1
+
+
+@njit(cache=True)
+def sim(o, h, l, c, el, start, end, side, entry, stop, t1, t2, trig, off, tf, tick, limit_entry):
+    """Exit of one trade; prices in, points out. trig < 0: no breakeven. t2 = t1 for one target.
+    limit_entry: the trade was filled inside bar `start`, so only the stop counts on that bar.
+    Returns (points leg 1, points leg 2, bars, code 1 stop / 2 targets / 3 close / 4 target 1 then stop or close)."""
     s = 1.0 if side > 0 else -1.0
-    stop = ref - s * sl * R
-    t1 = ref + s * tp1 * R
-    t2 = ref + s * (tp2 if tp2 > 0 else tp1) * R
+    u = s * (t1 - entry)
     open1 = True
     open2 = True
     p1 = 0.0
     p2 = 0.0
-    be_on = trig < 0.0
+    ext = 0.0
+    done = trig < 0.0
     for i in range(start, end):
-        hi = h[i]
-        lo = l[i]
-        if (s > 0 and lo <= stop) or (s < 0 and hi >= stop):
-            px = stop
-            if (s > 0 and o[i] < stop) or (s < 0 and o[i] > stop):
-                px = o[i]
-            px = px - s * tick
-            if open1:
-                p1 = s * (px - entry)
-            if open2:
-                p2 = s * (px - entry)
-            return p1, p2, i - start, 1
-        if not (stop_only_first and i == start):
-            if open1 and ((s > 0 and hi >= t1) or (s < 0 and lo <= t1)):
-                f = t1
-                if (s > 0 and o[i] > t1) or (s < 0 and o[i] < t1):
-                    f = o[i]
-                p1 = s * (f - s * tick - entry)
+        hi = s * (h[i] if s > 0 else l[i])
+        lo = s * (l[i] if s > 0 else h[i])
+        first = limit_entry and i == start
+        op = s * entry if first else s * o[i]
+        if lo <= s * stop:
+            p = min(op, s * stop) - tick - s * entry
+            return (p if open1 else p1), (p if open2 else p2), i - start, (1 if open1 else 4)
+        if not first:
+            if open1 and hi >= s * t1:
+                p1 = max(op, s * t1) - s * entry
                 open1 = False
-            if open2 and ((s > 0 and hi >= t2) or (s < 0 and lo <= t2)):
-                f = t2
-                if (s > 0 and o[i] > t2) or (s < 0 and o[i] < t2):
-                    f = o[i]
-                p2 = s * (f - s * tick - entry)
+            if open2 and hi >= s * t2:
+                p2 = max(op, s * t2) - s * entry
                 open2 = False
             if not open1 and not open2:
                 return p1, p2, i - start, 2
-            if not be_on:
-                fav = (hi - entry) if s > 0 else (entry - lo)
-                if fav >= trig * R:
-                    be_on = True
-                    nst = entry + s * off * R
-                    if (s > 0 and nst > stop) or (s < 0 and nst < stop):
-                        stop = nst
-    px = c[end - 1] - s * tick
-    if open1:
-        p1 = s * (px - entry)
-    if open2:
-        p2 = s * (px - entry)
-    return p1, p2, end - start, 3
+            ext = max(ext, hi - s * entry)
+        if not done and (i + 1 >= end or el[i + 1] // tf != el[i] // tf) and ext >= trig * u:
+            done = True
+            if s * entry + off * u > s * stop:
+                stop = s * (s * entry + off * u)
+    p = s * c[end - 1] - tick - s * entry
+    return (p if open1 else p1), (p if open2 else p2), end - start, (3 if open1 else 4)
 
 
 @njit(cache=True)
-def grid_sim(o, h, l, c, st, en, side, entry, ref, R, tick, combos, stop_only_first):
-    """Every trade (rows) x every exit setting (combos rows: tp1, tp2, sl, trig, off) -> leg points (n, k, 2)."""
-    n = len(st)
-    k = combos.shape[0]
-    out = np.zeros((n, k, 2))
-    for j in range(k):
-        for i in range(n):
-            if st[i] < 0:
-                continue
-            a, b2, _, _ = sim(o, h, l, c, st[i], en[i], side[i], entry[i], ref[i], R[i], combos[j, 0], combos[j, 1],
-                              combos[j, 2], combos[j, 3], combos[j, 4], tick, stop_only_first)
-            out[i, j, 0] = a
-            out[i, j, 1] = b2
+def orb_grid(o, h, l, c, el, st, en, side, entry, R, tf, tick, combos):
+    """Trades (rows) x exit settings (combos rows: tp, sl, trig, off) -> points."""
+    n, k = len(st), combos.shape[0]
+    out = np.zeros((n, k))
+    for i in range(n):
+        if st[i] < 0:
+            continue
+        for j in range(k):
+            t = entry[i] + side[i] * combos[j, 0] * R[i]
+            out[i, j] = sim(o, h, l, c, el, st[i], en[i], side[i], entry[i], entry[i] - side[i] * combos[j, 1] * R[i], t, t,
+                            combos[j, 2], combos[j, 3], tf, tick, False)[0]
     return out
 
 
-def _trig(spec: Spec) -> float:
-    if spec.be_trigger is None:
-        return -1.0
-    return float(spec.tp1) if spec.be_trigger == "tp1" else float(spec.be_trigger)
+@njit(cache=True)
+def ib_grid(o, h, l, c, el, br, st, en, side, edge, R, ext, cancel, tf, tick, combos):
+    """Sessions x exit settings (tp1, tp2, sl, trig, off) -> points of both legs, minute of the fill (1e9 = no trade)."""
+    n, k = len(st), combos.shape[0]
+    out = np.zeros((n, k))
+    when = np.full((n, k), 1e9)
+    for i in range(n):
+        if st[i] < 0:
+            continue
+        lev = edge[i] - side[i] * ext * R[i]
+        last, f = -1.0, -1
+        for j in range(k):
+            t1 = edge[i] + side[i] * combos[j, 0] * R[i]
+            if combos[j, 0] != last:
+                last = combos[j, 0]
+                f = ib_fill(o, h, l, el, br[i], st[i], en[i], side[i], lev, t1, cancel)
+            if f < 0:
+                continue
+            px = min(lev, o[f]) if side[i] > 0 else max(lev, o[f])
+            r = sim(o, h, l, c, el, f, en[i], side[i], px, edge[i] - side[i] * combos[j, 2] * R[i], t1,
+                    edge[i] + side[i] * combos[j, 1] * R[i], combos[j, 3], combos[j, 4], tf, tick, True)
+            out[i, j] = r[0] + r[1]
+            when[i, j] = el[f]
+    return out, when
+
+
+def minutes(b: pd.DataFrame, sess: str) -> np.ndarray:
+    """Minutes since the nominal session start, for every bar."""
+    return np.asarray((b.index.hour * 60 + b.index.minute - SESSIONS[sess][0]) % 1440, np.int64)
+
+
+def pick_side(mode: str, t_long: float, t_short: float) -> int:
+    """1 / -1 / 0 (no trade) from the minutes of the first upside and downside break (1e9 = none)."""
+    first = 0 if min(t_long, t_short) >= 1e9 or t_long == t_short else (1 if t_long < t_short else -1)
+    return {"both_first": first, "long_first": max(first, 0), "short_first": min(first, 0),
+            "long_any": 1 if t_long < 1e9 else 0, "short_any": -1 if t_short < 1e9 else 0}[mode]
+
+
+SIDE_MODE = {"long": "long_first", "short": "short_first", "both": "both_first"}
 
 
 def run(b: pd.DataFrame, spec: Spec, start=None, end=None, cache: dict | None = None) -> pd.DataFrame:
     """Trades of one model on bars b (NY time, bar open index). One row per trade with usd after costs.
-    `cache` (any dict) reuses the sessions and entries between calls on the same bars."""
+    `cache` (any dict) reuses the sessions and breaks between calls on the same bars."""
     mk = MARKETS[spec.market]
     tick, pv = mk["tick"], mk["pv"]
-    key = (id(b), spec.session, spec.kind, spec.or_min, spec.tf, spec.ib_min, spec.ext, str(start), str(end))
-    if cache is not None and key in cache:
-        e = cache[key]
-    else:
+    key = (id(b), spec.session, spec.kind, spec.or_min if spec.kind == "orb" else spec.ib_min, spec.tf, str(start), str(end))
+    if cache is None or key not in cache:
         ss = sessions(b, spec.session)
         if start is not None:
             ss = [s for s in ss if s[0] >= pd.Timestamp(start).date()]
         if end is not None:
             ss = [s for s in ss if s[0] <= pd.Timestamp(end).date()]
-        if spec.kind == "orb":
-            e = orb_entries(b, ss, spec.or_min, spec.tf, tick, spec.session)
-        else:
-            e = ib_entries(b, ss, spec.ib_min, spec.ext, tick, spec.session)
+        found = ((orb_entries(b, ss, spec.or_min, spec.tf, tick, spec.session) if spec.kind == "orb"
+                  else ib_breaks(b, ss, spec.ib_min, spec.tf, spec.session)), minutes(b, spec.session))
         if cache is not None:
-            cache[key] = e
+            cache[key] = found
+    e, el = found if cache is None else cache[key]
     o, h, l, c = (b[k].values.astype(np.float64) for k in ("open", "high", "low", "close"))
     wdname = {v: k for k, v in WD.items()}
     rows = []
     for r in e.to_dict("records"):
         wd = wdname[r["wd"]]
-        if spec.max_range_pct is not None and r["R"] / r["mid"] * 100 > spec.max_range_pct:
+        p = asdict(spec)
+        if spec.days is not None:
+            if wd not in spec.days:
+                continue
+            d = dict(spec.days[wd])
+            p["mode"] = SIDE_MODE[d.pop("side")]
+            p.update(d)
+        if p["max_range_pct"] is not None and r["R"] / r["mid"] * 100 >= p["max_range_pct"]:
             continue
-        mode = spec.mode
-        if spec.weekdays is not None:
-            d = spec.weekdays.get(wd)
-            if d is None:
-                continue
-            mode = {"long": "long_first", "short": "short_first", "both": "both_first"}[d]
-        t1, tm1 = r["t1"], r["t-1"]
-        lim = 1e9
-        if spec.cutoff_after_ib is not None:
-            lim = spec.ib_min + spec.cutoff_after_ib
-        if spec.weekday_cutoff_min and wd in spec.weekday_cutoff_min:
-            lim = spec.weekday_cutoff_min[wd]
-        t1 = t1 if t1 < lim else 1e9
-        tm1 = tm1 if tm1 < lim else 1e9
-        if mode == "both_first":
-            if min(t1, tm1) >= 1e9 or t1 == tm1:
-                continue
-            side = 1 if t1 < tm1 else -1
-        elif mode == "long_first":
-            if not (t1 < tm1):
-                continue
-            side = 1
-        elif mode == "short_first":
-            if not (tm1 < t1):
-                continue
-            side = -1
-        elif mode == "long_any":
-            if t1 >= 1e9:
-                continue
-            side = 1
-        else:
-            if tm1 >= 1e9:
-                continue
-            side = -1
-        st, px = int(r[f"st{side}"]), float(r[f"px{side}"])
+        side = pick_side(p["mode"], r["t1"], r["t-1"])
+        if side == 0:
+            continue
+        R, i1, k = float(r["R"]), int(r["i1"]), int(r[f"st{side}"])
         if spec.kind == "orb":
-            ref = px if spec.ref == "entry" else (r["orh"] if side == 1 else r["orl"])
+            px = float(r[f"px{side}"])
+            t1 = t2 = px + side * p["tp1"] * R
+            if p["tp2"]:
+                t2 = px + side * p["tp2"] * R
+            stop = px - side * p["sl"] * R
         else:
-            ref = float(r[f"ref{side}"])
-        R = float(r["R"])
-        stop_px = ref - side * spec.sl * R
-        risk = (abs(px - stop_px) + tick) * pv * spec.contracts
-        if spec.max_risk_usd is not None and risk > spec.max_risk_usd:
-            continue
-        trig = -1.0 if wd in spec.no_be_days else _trig(spec)
-        p1, p2, held, code = sim(o, h, l, c, st, int(r["i1"]), side, px, float(ref), R, float(spec.tp1),
-                                 float(spec.tp2 or 0.0), float(spec.sl), trig, float(spec.be_offset or 0.0), tick,
-                                 spec.kind == "ib")
+            edge = float(r["orh"] if side == 1 else r["orl"])
+            t1, t2 = edge + side * p["tp1"] * R, edge + side * (p["tp2"] or p["tp1"]) * R
+            stop, lev = edge - side * p["sl"] * R, edge - side * p["ext"] * R
+            k = ib_fill(o, h, l, el, int(r[f"br{side}"]), k, i1, side, lev, t1, bool(p["cancel_at_tp1"]))
+            if k < 0 or (p["cutoff_min"] is not None and el[k] >= p["cutoff_min"]):
+                continue
+            px = min(lev, o[k]) if side == 1 else max(lev, o[k])
+        if p["max_risk_usd"] is not None:
+            cap = p["max_risk_usd"] / pv / spec.contracts
+            if side * (px - stop) > cap:
+                stop = px - side * cap
+        trig = -1.0 if p["be_trigger"] is None else float(p["be_trigger"])
+        p1, p2, held, code = sim(o, h, l, c, el, k, i1, side, px, stop, t1, t2, trig, float(p["be_offset"] or 0.0),
+                                 spec.tf, tick, spec.kind == "ib")
         legs = (p1, p2) if spec.contracts == 2 else (p1,)
-        usd = sum(legs) * pv - 2 * COMMISSION * len(legs)
-        rows.append(dict(day=r["day"], weekday=wd, side=side, entry_time=b.index[min(st, len(b) - 1)], entry=px,
-                         range=R, stop_pts=abs(px - stop_px), points=sum(legs) / len(legs), usd=usd,
-                         exit={1: "stop", 2: "target", 3: "session end"}[code], bars=held))
+        rows.append(dict(day=r["day"], weekday=wd, side=side, entry_time=b.index[min(k, len(b) - 1)], entry=px, range=R,
+                         stop_pts=abs(px - stop), points=sum(legs) / len(legs),
+                         usd=sum(legs) * pv - 2 * COMMISSION * len(legs),
+                         exit={1: "stop", 2: "target", 3: "session end", 4: "target 1, rest later"}[code], bars=held))
     return pd.DataFrame(rows)
 
 
@@ -348,38 +350,53 @@ def stats(tr: pd.DataFrame) -> dict:
                 max_dd=round(float((eq - np.maximum.accumulate(np.r_[0.0, eq])[1:]).min()), 0))
 
 
-def _mid(lo, hi):
-    return round((lo + hi) / 2, 6)
+def _o(side, tp1, sl, trig, off):
+    return dict(side=side, tp1=tp1, sl=sl, be_trigger=trig, be_offset=off)
 
 
-def _days(**kw):
-    return {d: v for k, v in kw.items() for d in k.split("_")}
+def _i(side, ext, sl, tp1, tp2, trig, off, cutoff):
+    return dict(side=side, ext=ext, sl=sl, tp1=tp1, tp2=tp2, be_trigger=trig, be_offset=off, cutoff_min=cutoff)
 
 
-# The seven Edgeful templates (Jun 17 - Dec 17 2026 pages). Where a page prints a range for the per-weekday settings,
-# the midpoint is used; scripts/edgeful_orb.py --replicate also runs every low/mid/high corner of those ranges.
+# The seven Edgeful templates. 01 and 02 print every setting. 03-07 print only the range of each setting over the
+# weekdays; the weekday values below are the ones inside those ranges (5% steps) that best reproduce the page's equity
+# curve trade by trade (fitted on Jun 17 - Dec 17 2026, so only earlier dates are unseen). EDG3 fits a 15-minute London
+# balance, not 60. EDG6 is only partly recovered: about 16 of its 39 trades match.
 TEMPLATES = {
     "EDG1-NQ-ASIA-ORB15": Spec("NQ", "asia", "orb", or_min=15, tf=15, tp1=.25, sl=.25, max_range_pct=.5, max_risk_usd=3000,
-                               weekdays=_days(Sun_Mon_Tue_Wed_Fri="short", Thu="both")),
-    "EDG2-NQ-ASIA-ORB15-2T": Spec("NQ", "asia", "orb", or_min=15, tf=15, tp1=.25, tp2=.25, sl=.25, max_range_pct=5,
-                                  contracts=2, max_risk_usd=3000, weekdays=_days(Sun_Mon_Tue_Wed_Thu_Fri="short")),
-    "EDG3-ES-LONDON-IB": Spec("ES", "london", "ib", ib_min=60, ext=_mid(.10, .45), tp1=_mid(.25, .35), tp2=_mid(.70, .95),
-                              sl=_mid(.70, 1.0), be_trigger=_mid(.55, .95), be_offset=0.0, contracts=2,
-                              weekdays=_days(Sun_Thu_Fri="long", Tue_Wed="short", Mon="both"),
-                              weekday_cutoff_min=_days(Sun_Wed_Thu=90, Mon_Tue_Fri=120)),
-    "EDG4-NQ-LONDON-ORB15": Spec("NQ", "london", "orb", or_min=15, tf=5, tp1=_mid(.50, .75), sl=_mid(1.45, 2.0),
-                                 be_trigger=_mid(.45, .65), be_offset=_mid(0, .5), no_be_days=("Thu",), max_risk_usd=2150,
-                                 weekdays=_days(Sun_Mon_Wed_Thu="short", Tue="both", Fri="long")),
-    "EDG5-ES-NY-ORB10": Spec("ES", "ny", "orb", or_min=10, tf=5, tp1=_mid(.45, .65), sl=_mid(1.90, 2.0),
-                             be_trigger=_mid(.50, .80), be_offset=_mid(0, .05), max_range_pct=_mid(1, 5), max_risk_usd=2950,
-                             weekdays=_days(Mon="short", Tue="both", Wed_Thu_Fri="long")),
-    "EDG6-ES-NY-IB": Spec("ES", "ny", "ib", ib_min=60, ext=_mid(.30, .55), tp1=_mid(.25, .35), tp2=_mid(.75, 1.0),
-                          sl=_mid(.75, 1.0), be_trigger="tp1", be_offset=0.0, contracts=2,
-                          weekdays=_days(Mon="both", Tue_Wed_Thu="short", Fri="long"),
-                          weekday_cutoff_min=_days(Mon_Tue_Wed_Thu_Fri=270)),
-    "EDG7-ES-ASIA-ORB10": Spec("ES", "asia", "orb", or_min=10, tf=5, tp1=_mid(.50, .75), sl=_mid(1.75, 1.95),
-                               be_trigger=_mid(.30, .85), be_offset=_mid(.20, .75), max_range_pct=_mid(.5, 1.25),
-                               max_risk_usd=1050, weekdays=_days(Sun_Tue="short", Mon_Thu_Fri="long", Wed="both")),
+                               days={d: dict(side="both" if d == "Thu" else "short") for d in ("Mon", "Tue", "Wed", "Thu", "Fri")}),
+    "EDG2-NQ-ASIA-ORB15-2T": Spec("NQ", "asia", "orb", or_min=15, tf=15, tp1=.25, tp2=.25, sl=.25, max_range_pct=5, contracts=2,
+                                  max_risk_usd=3000, days={d: dict(side="short") for d in ("Mon", "Tue", "Wed", "Thu", "Fri")}),
+    "EDG3-ES-LONDON-IB15": Spec("ES", "london", "ib", ib_min=15, tf=5, contracts=2, days={
+        "Mon": _i("both", 0.45, 1, 0.3, 0.85, 0.7, 0.65, 120),
+        "Tue": _i("short", 0.1, 0.85, 0.25, 0.95, 0.75, 0.75, 120),
+        "Wed": _i("short", 0.45, 0.7, 0.35, 0.95, 0.7, 0.65, 90),
+        "Thu": _i("long", 0.2, 0.8, 0.25, 0.7, 0.8, 0.5, 90),
+        "Fri": _i("long", 0.3, 0.85, 0.25, 0.95, 0.8, 0.15, 120)}),
+    "EDG4-NQ-LONDON-ORB15": Spec("NQ", "london", "orb", or_min=15, tf=5, max_risk_usd=2150, days={
+        "Mon": _o("short", 0.6, 2, 0.45, 0.45),
+        "Tue": _o("both", 0.75, 1.9, 0.45, 0.25),
+        "Wed": _o("short", 0.5, 1.75, 0.5, 0.5),
+        "Thu": _o("short", 0.5, 1.45, 0.45, 0),
+        "Fri": _o("long", 0.7, 1.45, 0.45, 0.45)}),
+    "EDG5-ES-NY-ORB10": Spec("ES", "ny", "orb", or_min=10, tf=5, max_range_pct=5, max_risk_usd=2950, days={
+        "Mon": _o("short", 0.45, 1.9, 0.65, 0),
+        "Tue": _o("both", 0.65, 1.95, 0.7, 0),
+        "Wed": _o("long", 0.6, 1.9, 0.5, 0.05),
+        "Thu": _o("long", 0.5, 1.9, 0.5, 0.05),
+        "Fri": _o("long", 0.5, 1.95, 0.5, 0)}),
+    "EDG6-ES-NY-IB60": Spec("ES", "ny", "ib", ib_min=60, tf=5, contracts=2, cancel_at_tp1=True, days={
+        "Mon": _i("both", 0.35, 0.75, 0.35, 0.9, 0.25, 0.25, 270),
+        "Tue": _i("short", 0.3, 0.95, 0.3, 0.9, 0.5, 0.25, 330),
+        "Wed": _i("short", 0.3, 0.75, 0.35, 0.85, 0.25, 0.05, 210),
+        "Thu": _i("short", 0.3, 0.9, 0.25, 0.95, 0.65, 0.65, 150),
+        "Fri": _i("long", 0.5, 0.8, 0.35, 0.75, 0.5, 0.5, 390)}),
+    "EDG7-ES-ASIA-ORB10": Spec("ES", "asia", "orb", or_min=10, tf=5, max_range_pct=1.25, max_risk_usd=1050, days={
+        "Mon": _o("long", 0.65, 1.75, 0.3, 0.2),
+        "Tue": _o("short", 0.75, 1.95, 0.75, 0.75),
+        "Wed": _o("both", 0.55, 1.95, 0.3, 0.2),
+        "Thu": _o("long", 0.5, 1.8, 0.3, 0.2),
+        "Fri": _o("long", 0.5, 1.75, 0.55, 0.75)}),
 }
 
 

@@ -1,13 +1,13 @@
 """The seven Edgeful ORB / IB templates on ES and NQ: as printed, a full settings sweep, and the library of profitable settings.
 
     python scripts/edgeful_orb.py --download            # Dukascopy 1-min S&P 500 + Nasdaq 100 CFD bars (24h proxy for ES/NQ)
-    python scripts/edgeful_orb.py --replicate           # the seven pages as printed (+ every corner of the printed ranges)
+    python scripts/edgeful_orb.py --replicate           # the seven pages as printed 
     python scripts/edgeful_orb.py --check DIR           # proxy vs real futures bars (DIR/ES_1min.parquet, DIR/NQ_1min.parquet)
-    python scripts/edgeful_orb.py --sweep               # ~5.4M settings, needs numba; writes reports/edgeful_orb/sweep_*.parquet
+    python scripts/edgeful_orb.py --sweep               # ~5.8M settings, needs numba; writes reports/edgeful_orb/sweep_*.parquet
     python scripts/edgeful_orb.py --library             # builds envs/edgeful-orb-library/library.csv.gz from the sweep
 
 Window: the last 12 months (2025-12-28 .. 2026-12-24). First 6 months (to 2026-06-26) vs last 6 is the walk-forward split.
-Costs as on the Edgeful pages: 1 tick slippage per fill, $1 per contract per side. See src/quant/live/edgeful_orb.py for the rules.
+Costs as on the Edgeful pages: 1 tick slippage on market and stop fills, $1 per contract per side. See src/quant/live/edgeful_orb.py for the rules.
 """
 from __future__ import annotations
 
@@ -31,19 +31,11 @@ OUT = ROOT / "reports" / "edgeful_orb"
 START, END = "2025-12-28", "2026-12-24"
 TRAIN_END = pd.Timestamp("2026-06-26").date()
 PAGE = (pd.Timestamp("2026-06-17").date(), pd.Timestamp("2026-12-17").date())
-PAPER = {  # what the Edgeful pages report for Jun 17 - Dec 17 2026
-    "EDG1-NQ-ASIA-ORB15": (68, .735, 6734, 2.70), "EDG2-NQ-ASIA-ORB15-2T": (51, .725, 8916, 2.43),
-    "EDG3-ES-LONDON-IB": (69, .725, 10162, 2.72), "EDG4-NQ-LONDON-ORB15": (81, .716, 14858, 2.58),
-    "EDG5-ES-NY-ORB10": (79, .696, 14217, 2.37), "EDG6-ES-NY-IB": (39, .692, 17232, 2.54),
-    "EDG7-ES-ASIA-ORB10": (76, .684, 4173, 2.99)}
-# printed ranges per template (low, high) for the corner runs
-RANGES = {
-    "EDG3-ES-LONDON-IB": dict(ext=(.10, .45), tp1=(.25, .35), tp2=(.70, .95), sl=(.70, 1.0), be_trigger=(.55, .95)),
-    "EDG4-NQ-LONDON-ORB15": dict(tp1=(.50, .75), sl=(1.45, 2.0), be_trigger=(.45, .65), be_offset=(0, .5)),
-    "EDG5-ES-NY-ORB10": dict(tp1=(.45, .65), sl=(1.90, 2.0), be_trigger=(.50, .80), be_offset=(0, .05), max_range_pct=(1, 5)),
-    "EDG6-ES-NY-IB": dict(ext=(.30, .55), tp1=(.25, .35), tp2=(.75, 1.0), sl=(.75, 1.0)),
-    "EDG7-ES-ASIA-ORB10": dict(tp1=(.50, .75), sl=(1.75, 1.95), be_trigger=(.30, .85), be_offset=(.20, .75), max_range_pct=(.5, 1.25)),
-}
+PAPER = {  # what the Edgeful pages report for Jun 17 - Dec 17 2026: trades, win rate, net, profit factor, max drawdown
+    "EDG1-NQ-ASIA-ORB15": (68, .735, 6734, 2.70, -879), "EDG2-NQ-ASIA-ORB15-2T": (51, .725, 8916, 2.43, -1758),
+    "EDG3-ES-LONDON-IB15": (69, .725, 10162, 2.72, -962), "EDG4-NQ-LONDON-ORB15": (81, .716, 14858, 2.58, -2853),
+    "EDG5-ES-NY-ORB10": (79, .696, 14217, 2.37, -2340), "EDG6-ES-NY-IB60": (39, .692, 17232, 2.54, -1933),
+    "EDG7-ES-ASIA-ORB10": (76, .684, 4173, 2.99, -427)}
 
 
 # ----------------------------------------------------------------------------------------------------------- data
@@ -80,26 +72,17 @@ def bars(market: str) -> pd.DataFrame:
 def replicate():
     OUT.mkdir(parents=True, exist_ok=True)
     B = {m: bars(m) for m in E.MARKETS}
-    rows, corners, cache = [], [], {}
+    rows = []
     for k, s in E.TEMPLATES.items():
         tr = E.run(B[s.market], s, START, END)
-        pg = tr[(tr.day >= PAGE[0]) & (tr.day <= PAGE[1])]
-        p = PAPER[k]
-        rows.append({"template": k, **{f"12m_{a}": v for a, v in E.stats(tr).items()},
-                     **{f"page_{a}": v for a, v in E.stats(pg).items()},
-                     "edgeful_trades": p[0], "edgeful_win": p[1], "edgeful_net": p[2], "edgeful_pf": p[3]})
+        pg, before = tr[(tr.day >= PAGE[0]) & (tr.day <= PAGE[1])], tr[tr.day < PAGE[0]]
+        rows.append({"template": k, **dict(zip(("edgeful_trades", "edgeful_win", "edgeful_net", "edgeful_pf", "edgeful_max_dd"), PAPER[k])),
+                     **{f"page_{a}": v for a, v in E.stats(pg).items()}, **{f"before_{a}": v for a, v in E.stats(before).items()},
+                     **{f"12m_{a}": v for a, v in E.stats(tr).items()}})
         tr.to_csv(OUT / f"trades_{k}.csv", index=False)
-        rg = RANGES.get(k, {})
-        for combo in itertools.product(*[(lo, (lo + hi) / 2, hi) for lo, hi in rg.values()]):
-            kw = dict(zip(rg, combo))
-            c = E.Spec(**{**{f: getattr(s, f) for f in E.Spec.__dataclass_fields__}, **kw})
-            corners.append({"template": k, **kw, **E.stats(E.run(B[s.market], c, START, END, cache))})
     a = pd.DataFrame(rows)
     a.to_csv(OUT / "as_printed.csv", index=False)
-    c = pd.DataFrame(corners)
-    c.to_csv(OUT / "corners.csv", index=False)
-    print(a.to_string())
-    print(c.groupby("template").net.describe().round(0))
+    print(a.T.to_string())
 
 
 def check(folder: Path):
@@ -123,94 +106,87 @@ def check(folder: Path):
 # ---------------------------------------------------------------------------------------------------------- sweep
 TP = [.1, .15, .2, .25, .3, .4, .5, .625, .75, 1, 1.25, 1.5, 2]
 SL = [.1, .25, .5, .75, 1, 1.25, 1.5, 1.75, 2]
-BE = [(-1, 0), (.3, 0), (.5, 0), (.75, 0), (.5, .25), (.75, .25), (.9, .5)]
-ORB_EXITS = np.array([(tp, 0, sl, tr, of) for tp in TP for sl in SL for tr, of in BE if tr < tp], float)
-IB_EXITS = np.array([(t1, t2, sl, tr, 0) for t1 in (.15, .25, .35, .5) for t2 in (.5, .7, .95, 1.25, 1.5)
-                     for sl in (.5, .7, .85, 1, 1.5) for tr in (-1, -2, .55, .75, .95) if t2 > t1], float)
-ORB_ENTRY = [dict(or_min=m, tf=f, ref=r) for m in (5, 10, 15, 30, 60) for f in (1, 5, 15) for r in ("entry", "edge")]
-IB_ENTRY = [dict(ib_min=m, ext=e) for m in (30, 60) for e in (0, .1, .2, .3, .45, .55)]
-IB_CUTS = [30, 60, 120, None]
-CAPS = [None, .25, .5, .75, 1.0]           # skip ranges wider than this % of price
+BE = [(-1, 0), (.3, 0), (.5, 0), (.75, 0), (.5, .25), (.75, .25), (.75, .5), (.9, .5)]     # shares of the distance to target 1
+ORB_EXITS = np.array([(tp, sl, tr, of) for tp in TP for sl in SL for tr, of in BE], float)
+IB_EXITS = np.array([(t1, t2, sl, tr, of) for t1 in (.15, .25, .35, .5) for t2 in (.5, .7, .95, 1.25, 1.5) for sl in (.7, .85, 1, 1.5)
+                     for tr, of in ((-1, 0), (.5, 0), (.75, 0), (1, 0), (.75, .5)) if t2 > t1], float)
+ORB_ENTRY = [dict(or_min=m, tf=f) for m in (5, 10, 15, 30, 60) for f in (1, 5, 15)]
+IB_ENTRY = [dict(ib_min=m, tf=5, ext=e, cancel_at_tp1=c) for m in (15, 30, 60) for e in (0, .1, .2, .3, .4, .5) for c in (False, True)]
+IB_CUTS = [60, 120, None]                  # minutes after the balance
+CAPS = dict(orb=[None, .25, .5, .75, 1.0], ib=[None, .5, 1.0])      # skip ranges of this % of price or more
 
 
 def sweep_one(b, market, sess, kind):
     mk = E.MARKETS[market]
     tick, pv = mk["tick"], mk["pv"]
     o, h, l, c = (b[k].values.astype(np.float64) for k in ("open", "high", "low", "close"))
+    el = E.minutes(b, sess)
     ss = [s for s in E.sessions(b, sess) if pd.Timestamp(START).date() <= s[0] <= pd.Timestamp(END).date()]
-    raw = ORB_EXITS if kind == "orb" else IB_EXITS
-    exits = raw.copy()
-    if kind == "ib":
-        exits[:, 3] = np.where(exits[:, 3] == -2, exits[:, 0], exits[:, 3])   # breakeven after target 1
-    cts = 1 if kind == "orb" else 2
-    rows, keep = [], {}
+    exits, cts = (ORB_EXITS, 1) if kind == "orb" else (IB_EXITS, 2)
+    parts, keep = [], {}
     cal = {s[0]: i for i, s in enumerate(ss)}
     for ec in (ORB_ENTRY if kind == "orb" else IB_ENTRY):
         e = (E.orb_entries(b, ss, ec["or_min"], ec["tf"], tick, sess) if kind == "orb"
-             else E.ib_entries(b, ss, ec["ib_min"], ec["ext"], tick, sess))
+             else E.ib_breaks(b, ss, ec["ib_min"], ec["tf"], sess))
         if not len(e):
             continue
-        n, R, mid, days = len(e), e.R.values, e.mid.values, e.day.values
-        pos = np.array([cal[d] for d in days])
+        n, R, mid, days = len(e), e.R.values.astype(float), e.mid.values, e.day.values
+        pos, i1 = np.array([cal[d] for d in days]), e.i1.values.astype(np.int64)
         res = {}
         for side in (1, -1):
-            st = e[f"st{side}"].values.astype(np.int64)
-            px = e[f"px{side}"].fillna(0).values
+            st, sd = e[f"st{side}"].values.astype(np.int64), np.full(n, side, np.int64)
             if kind == "orb":
-                ref = px if ec["ref"] == "entry" else (e.orh.values if side == 1 else e.orl.values)
+                pts = E.orb_grid(o, h, l, c, el, st, i1, sd, e[f"px{side}"].fillna(0).values, R, ec["tf"], tick, exits)
+                when = np.where(st[:, None] >= 0, 0.0, 1e9)
             else:
-                ref = e[f"ref{side}"].fillna(0).values
-            legs = E.grid_sim(o, h, l, c, st, e.i1.values.astype(np.int64), np.full(n, side, np.int64), px,
-                              np.asarray(ref, float), R.astype(float), tick, exits, kind == "ib")
-            usd = (legs[:, :, 0] + (legs[:, :, 1] if cts == 2 else 0)) * pv - 2 * E.COMMISSION * cts
-            usd[st < 0] = 0
-            res[side] = (usd, st >= 0)
+                edge = (e.orh if side == 1 else e.orl).values.astype(float)
+                pts, when = E.ib_grid(o, h, l, c, el, e[f"br{side}"].values.astype(np.int64), st, i1, sd, edge, R, ec["ext"],
+                                      ec["cancel_at_tp1"], ec["tf"], tick, exits)
+            res[side] = (pts * pv - 2 * E.COMMISSION * cts, when)
+        trm = days <= TRAIN_END
+        pgm = (days >= PAGE[0]) & (days <= PAGE[1])
         for cut in (IB_CUTS if kind == "ib" else [None]):
             lim = ec["ib_min"] + cut if cut is not None else 1e9
-            tl = np.where(res[1][1] & (e.t1.values < lim), e.t1.values, 1e9)
-            ts = np.where(res[-1][1] & (e["t-1"].values < lim), e["t-1"].values, 1e9)
-            z = np.zeros(n, bool)
-            masks = {"both_first": ((tl < ts), (ts < tl)), "long_first": ((tl < ts), z), "short_first": (z, (ts < tl)),
-                     "long_any": ((tl < 1e9), z), "short_any": (z, (ts < 1e9))}
-            for cap in CAPS:
-                capm = np.ones(n, bool) if cap is None else (R / mid * 100 <= cap)
-                for mode, (ml, ms) in masks.items():
-                    ml2, ms2 = ml & capm, ms & capm
-                    P = res[1][0] * ml2[:, None] + res[-1][0] * ms2[:, None]
-                    tm = ml2 | ms2
-                    nt = int(tm.sum())
-                    if nt < 10:
+            for cap in CAPS[kind]:
+                capm = np.ones(n, bool) if cap is None else (R / mid * 100 < cap)
+                for mode in E.MODES:
+                    sides = np.array([E.pick_side(mode, a, z) for a, z in zip(e.t1.values, e["t-1"].values)]) * capm
+                    P, T = np.zeros((n, len(exits))), np.zeros((n, len(exits)), bool)
+                    for side in (1, -1):
+                        m = (sides == side)[:, None] & (res[side][1] < lim)
+                        P += np.where(m, res[side][0], 0)
+                        T |= m
+                    nt = T.sum(0)
+                    ok = np.flatnonzero(nt >= 10)
+                    if not len(ok):
                         continue
-                    Pt, dt = P[tm], days[tm]
-                    trm, pgm = dt <= TRAIN_END, (dt >= PAGE[0]) & (dt <= PAGE[1])
-                    net = Pt.sum(0)
-                    gl = -np.where(Pt < 0, Pt, 0).sum(0)
-                    eq = np.cumsum(Pt, 0)
-                    dd = (eq - np.maximum.accumulate(np.vstack([np.zeros((1, eq.shape[1])), eq]), 0)[1:]).min(0)
-                    sd = Pt.std(0, ddof=1)
-                    t = np.where(sd > 0, Pt.mean(0) / np.where(sd > 0, sd, 1) * np.sqrt(nt), 0)
-                    base = dict(market=market, session=sess, kind=kind, **ec, cutoff_after_ib=cut, max_range_pct=cap, mode=mode,
-                                contracts=cts)
-                    for j in range(len(exits)):
-                        tp1, tp2, sl, _, off = exits[j]
-                        tr_ = raw[j, 3]
-                        spec = {**base, "tp1": tp1, "tp2": tp2 if tp2 > 0 else None, "sl": sl,
-                                "be_trigger": None if tr_ == -1 else ("tp1" if tr_ == -2 else tr_),
-                                "be_offset": off if tr_ != -1 else None}
-                        rows.append((json.dumps(spec, sort_keys=True), nt, int(trm.sum()), (Pt[:, j] > 0).mean(), net[j],
-                                     Pt[trm, j].sum(), Pt[~trm, j].sum(), Pt[pgm, j].sum(), int(pgm.sum()),
-                                     (Pt[pgm, j] > 0).mean() if pgm.any() else np.nan,
-                                     float(np.where(Pt[:, j] > 0, Pt[:, j], 0).sum() / gl[j]) if gl[j] > 0 else 99.0,
-                                     dd[j], t[j]))
-                        if net[j] > 0 and nt >= 40:
+                    net, gain, npg = P.sum(0), np.where(P > 0, P, 0).sum(0), T[pgm].sum(0)
+                    loss = gain - net
+                    eq = np.vstack([np.zeros((1, len(exits))), np.cumsum(P, 0)])
+                    dd = (eq - np.maximum.accumulate(eq, 0)).min(0)
+                    sd = np.sqrt(np.maximum(((P ** 2).sum(0) - net ** 2 / np.maximum(nt, 1)) / np.maximum(nt - 1, 1), 1e-9))
+                    base = dict(market=market, session=sess, kind=kind, **ec, cutoff_min=None if cut is None else lim, max_range_pct=cap,
+                                mode=mode, contracts=cts)
+                    specs = []
+                    for j in ok:
+                        x = exits[j]
+                        tp1, tp2, sl, tr, off = (x[0], None, *x[1:]) if kind == "orb" else x
+                        specs.append(json.dumps({**base, "tp1": tp1, "tp2": tp2, "sl": sl, "be_trigger": None if tr < 0 else tr,
+                                                 "be_offset": None if tr < 0 else off}, sort_keys=True))
+                    parts.append(pd.DataFrame(dict(
+                        spec=specs, trades=nt[ok], trades_first_6m=T[trm].sum(0)[ok], win=((P > 0).sum(0) / np.maximum(nt, 1))[ok],
+                        net=net[ok], net_first_6m=P[trm].sum(0)[ok], net_last_6m=P[~trm].sum(0)[ok], net_page=P[pgm].sum(0)[ok],
+                        trades_page=npg[ok], win_page=((P[pgm] > 0).sum(0) / np.maximum(npg, 1))[ok],
+                        pf=np.where(loss > 0, gain / np.maximum(loss, 1e-9), 99.0)[ok], max_dd=dd[ok],
+                        t=(net / np.maximum(nt, 1) / sd * np.sqrt(nt))[ok])))
+                    for q, j in enumerate(ok):
+                        if net[j] > 0 and nt[j] >= 40:
                             v = np.zeros(len(ss), np.float32)
                             v[pos] = np.round(P[:, j], 2)
                             hh = hashlib.sha1(v.tobytes()).hexdigest()[:16]
-                            keep.setdefault(hh, [rows[-1][0], v, 0])[2] += 1
-        print(f"  {market} {sess} {kind} {ec}: {len(rows):,} settings", flush=True)
-    cols = ["spec", "trades", "trades_first_6m", "win", "net", "net_first_6m", "net_last_6m", "net_page", "trades_page",
-            "win_page", "pf", "max_dd", "t"]
-    df = pd.DataFrame(rows, columns=cols)
+                            keep.setdefault(hh, [specs[q], v, 0])[2] += 1
+        print(f"  {market} {sess} {kind} {ec}: {sum(map(len, parts)):,} settings", flush=True)
+    df = pd.concat(parts, ignore_index=True)
     df["trades_last_6m"] = df.trades - df.trades_first_6m
     return df, keep, [str(s[0]) for s in ss]
 
@@ -241,16 +217,17 @@ def rules(s: dict) -> str:
           "short_first": "short only if the first break is down", "long_any": "first upside break",
           "short_any": "first downside break"}[s["mode"]]
     if s["kind"] == "orb":
-        e = f"{s['or_min']}m opening range, {s['tf']}m candle close outside it, {md}; levels from {'entry' if s['ref'] == 'entry' else 'range edge'}"
-        x = f"target {s['tp1'] * 100:g}% of range, stop {s['sl'] * 100:g}%"
+        e = f"{s['or_min']}m opening range, {s['tf']}m candle close outside it, {md}"
+        x = f"target {s['tp1'] * 100:g}% of range, stop {s['sl'] * 100:g}%, both from entry"
     else:
-        e = f"{s['ib_min']}m initial balance, stop entry {s['ext'] * 100:g}% beyond the edge, {md}" + (
-            f", entries until {s['cutoff_after_ib']}m after the IB" if s.get("cutoff_after_ib") else "")
-        x = f"2 contracts: targets {s['tp1'] * 100:g}% / {s['tp2'] * 100:g}%, stop {s['sl'] * 100:g}%"
+        e = f"{s['ib_min']}m initial balance, after a break limit entry {s['ext'] * 100:g}% back inside the range, {md}" + (
+            f", fills until {s['cutoff_min']}m after the session start" if s.get("cutoff_min") else "") + (
+            ", cancelled if target 1 trades first" if s.get("cancel_at_tp1") else "")
+        x = f"2 contracts: targets {s['tp1'] * 100:g}% / {s['tp2'] * 100:g}% beyond the edge, stop {s['sl'] * 100:g}% inside it"
     bt = s.get("be_trigger")
-    be = "" if bt is None else ("; breakeven after target 1" if bt == "tp1" else
-                                f"; stop to entry{'+' + format(s['be_offset'] * 100, 'g') + '%' if s.get('be_offset') else ''} after {bt * 100:g}%")
-    cap = "" if s.get("max_range_pct") is None else f"; skip ranges over {s['max_range_pct']:g}% of price"
+    be = "" if bt is None else f"; at {bt * 100:g}% of the way to {'target' if s['kind'] == 'orb' else 'target 1'} the stop moves to entry" + (
+        f" +{s['be_offset'] * 100:g}% of that distance" if s.get("be_offset") else "")
+    cap = "" if s.get("max_range_pct") is None else f"; skip ranges of {s['max_range_pct']:g}% of price or more"
     return f"{s['market']} {S}: {e}; {x}{be}{cap}; out at session end"
 
 
@@ -270,7 +247,7 @@ def library(min_t=2.0):
         X.append((M, days))
         cal |= set(days)
     L = pd.concat(parts, ignore_index=True)
-    L["library_id"] = "O-" + L.spec.map(lambda s: hashlib.sha1(s.encode()).hexdigest()[:8])
+    L["library_id"] = "O-" + L.spec.map(lambda s: hashlib.sha1(s.encode()).hexdigest()[:12])
     L["market"] = L.family.str[:2]
     L["rules"] = L.spec.map(lambda s: rules(json.loads(s)))
     L["side"] = L.spec.map(lambda s: json.loads(s)["mode"])

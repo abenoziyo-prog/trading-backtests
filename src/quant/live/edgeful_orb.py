@@ -18,6 +18,9 @@ extremes; the stop then moves to entry + be_offset x that same distance.
 max_risk_usd caps the loss of the whole position: the stop is pulled in, the trade is not skipped.
 Modes: both_first (trade the first break), long_first / short_first (only when the first break is that way),
 long_any / short_any (the first break that way, whatever came before).
+Day filters, both known before the entry: rel_range keeps ranges of lo to hi times the median range of the 20 sessions
+before; trend = (days, 1 or -1) trades only with (1) or against (-1) the last price before the session compared with the
+average price of the last 1, 5 or 20 trading days (1,380 one-minute bars a day).
 Exits on 1-minute bars, stop before targets in the same bar; what is open leaves at the session's last close.
 Costs: one tick on market and stop fills (none on limit fills) and $1 per contract per side, as Edgeful charges them.
 Asia sessions are dated by the day they END (CME trade date).
@@ -25,7 +28,7 @@ Asia sessions are dated by the day they END (CME trade date).
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace  # noqa: F401 (replace: used by scripts and tests)
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +46,7 @@ SESSIONS = {"asia": (19 * 60, 4 * 60), "london": (3 * 60, 11 * 60), "ny": (9 * 6
 COMMISSION = 1.0                          # $ per contract per side
 MODES = ("both_first", "long_first", "short_first", "long_any", "short_any")
 LIBRARY = Path(__file__).resolve().parents[3] / "envs" / "edgeful-orb-library" / "library.csv.gz"
+IMPROVED_LIBRARY = LIBRARY.with_name("improved.csv.gz")
 WD = dict(Mon=0, Tue=1, Wed=2, Thu=3, Fri=4, Sat=5, Sun=6)
 
 
@@ -66,6 +70,8 @@ class Spec:
     cancel_at_tp1: bool = False
     contracts: int = 1
     max_risk_usd: float | None = None
+    rel_range: tuple | None = None       # (lo, hi): range / median range of the 20 sessions before, lo <= x < hi
+    trend: tuple | None = None           # (days, sign): sign of price - mean over `days`, times side, must equal sign
     # per-weekday settings: {"Mon": {"side": "short", "tp1": .5, ...}}; days not listed are not traded
     days: dict | None = field(default=None, hash=False, compare=False)
 
@@ -73,6 +79,9 @@ class Spec:
     def from_json(s: str | dict) -> "Spec":
         d = json.loads(s) if isinstance(s, str) else dict(s)
         d = {k: v for k, v in d.items() if k in Spec.__dataclass_fields__}
+        for k in ("rel_range", "trend"):
+            if d.get(k) is not None:
+                d[k] = tuple(d[k])
         return Spec(**d)
 
 
@@ -102,7 +111,8 @@ def sessions(b: pd.DataFrame, sess: str) -> list[tuple]:
 
 def _elapsed(b, i0, i1, sess):
     """Minutes since the nominal session start; None when the session's first bar is late (holiday opens)."""
-    tm = np.asarray(b.index.hour[i0:i1] * 60 + b.index.minute[i0:i1])
+    t = b.index[i0:i1]                       # slice first: the whole index is slow to convert for every session
+    tm = np.asarray(t.hour * 60 + t.minute)
     if not len(tm) or tm[0] != SESSIONS[sess][0]:
         return None
     return (tm - tm[0]) % 1440
@@ -122,7 +132,7 @@ def orb_entries(b: pd.DataFrame, ss: list, or_min: int, tf: int, tick: float, se
         orh, orl = h[i0:i1][orm].max(), l[i0:i1][orm].min()
         if orh <= orl:
             continue
-        rec = {"day": day, "wd": wd, "orh": orh, "orl": orl, "R": orh - orl, "mid": (orh + orl) / 2, "i1": i1,
+        rec = {"day": day, "wd": wd, "orh": orh, "orl": orl, "R": orh - orl, "mid": (orh + orl) / 2, "i0": i0, "i1": i1,
                "st1": -1, "st-1": -1, "t1": 1e9, "t-1": 1e9, "px1": np.nan, "px-1": np.nan}
         g = el // tf
         first = -(-or_min // tf)
@@ -155,7 +165,7 @@ def ib_breaks(b: pd.DataFrame, ss: list, ib_min: int, tf: int, sess: str) -> pd.
         ibh, ibl = h[i0:i0 + n].max(), l[i0:i0 + n].min()
         if ibh <= ibl:
             continue
-        rec = {"day": day, "wd": wd, "orh": ibh, "orl": ibl, "R": ibh - ibl, "mid": (ibh + ibl) / 2, "i1": i1}
+        rec = {"day": day, "wd": wd, "orh": ibh, "orl": ibl, "R": ibh - ibl, "mid": (ibh + ibl) / 2, "i0": i0, "i1": i1}
         g = el // tf
         for side, hit in ((1, np.flatnonzero(h[i0 + n:i1] > ibh)), (-1, np.flatnonzero(l[i0 + n:i1] < ibl))):
             e = n + hit[0] if len(hit) else -1
@@ -163,6 +173,18 @@ def ib_breaks(b: pd.DataFrame, ss: list, ib_min: int, tf: int, sess: str) -> pd.
                         f"st{side}": i0 + int(np.searchsorted(g, g[e], "right")) if e >= 0 else -1})
         rows.append(rec)
     return pd.DataFrame(rows)
+
+
+def day_filters(e: pd.DataFrame, c: np.ndarray, rel: bool, days: int | None) -> tuple[np.ndarray, np.ndarray]:
+    """Per session: range / median range of the 20 sessions before (nan under 10), and the sign of the last price before
+    the session against the mean of the `days` trading days before it (0 without a trend filter)."""
+    ratio = (e.R / e.R.rolling(20, min_periods=10).median().shift(1)).to_numpy(float) if rel else np.full(len(e), np.nan)
+    if not days:
+        return ratio, np.zeros(len(e))
+    i0 = e.i0.to_numpy()
+    k = np.maximum(i0 - 1380 * days, 0)
+    cs = np.r_[0.0, np.cumsum(c)]
+    return ratio, np.sign(c[np.maximum(i0 - 1, 0)] - (cs[i0] - cs[k]) / np.maximum(i0 - k, 1))
 
 
 @njit(cache=True)
@@ -283,8 +305,8 @@ def run(b: pd.DataFrame, spec: Spec, start=None, end=None, cache: dict | None = 
     key = (id(b), spec.session, spec.kind, spec.or_min if spec.kind == "orb" else spec.ib_min, spec.tf, str(start), str(end))
     if cache is None or key not in cache:
         ss = sessions(b, spec.session)
-        if start is not None:
-            ss = [s for s in ss if s[0] >= pd.Timestamp(start).date()]
+        if start is not None:                 # 45 days more: the relative range needs the sessions before the start
+            ss = [s for s in ss if s[0] >= pd.Timestamp(start).date() - pd.Timedelta(days=45)]
         if end is not None:
             ss = [s for s in ss if s[0] <= pd.Timestamp(end).date()]
         found = ((orb_entries(b, ss, spec.or_min, spec.tf, tick, spec.session) if spec.kind == "orb"
@@ -294,10 +316,15 @@ def run(b: pd.DataFrame, spec: Spec, start=None, end=None, cache: dict | None = 
     e, el = found if cache is None else cache[key]
     o, h, l, c = (b[k].values.astype(np.float64) for k in ("open", "high", "low", "close"))
     wdname = {v: k for k, v in WD.items()}
-    rows = []
-    for r in e.to_dict("records"):
+    rows, base = [], asdict(spec)
+    ratio, way = day_filters(e, c, spec.rel_range is not None, spec.trend[0] if spec.trend else None)
+    for r, rel, up in zip(e.to_dict("records"), ratio, way):
+        if start is not None and r["day"] < pd.Timestamp(start).date():
+            continue
+        if spec.rel_range is not None and not np.isnan(rel) and not spec.rel_range[0] <= rel < spec.rel_range[1]:
+            continue
         wd = wdname[r["wd"]]
-        p = asdict(spec)
+        p = dict(base)
         if spec.days is not None:
             if wd not in spec.days:
                 continue
@@ -307,7 +334,7 @@ def run(b: pd.DataFrame, spec: Spec, start=None, end=None, cache: dict | None = 
         if p["max_range_pct"] is not None and r["R"] / r["mid"] * 100 >= p["max_range_pct"]:
             continue
         side = pick_side(p["mode"], r["t1"], r["t-1"])
-        if side == 0:
+        if side == 0 or (spec.trend and up * side != spec.trend[1]):
             continue
         R, i1, k = float(r["R"]), int(r["i1"]), int(r[f"st{side}"])
         if spec.kind == "orb":
@@ -359,9 +386,10 @@ def _i(side, ext, sl, tp1, tp2, trig, off, cutoff):
 
 
 # The seven Edgeful templates. 01 and 02 print every setting. 03-07 print only the range of each setting over the
-# weekdays; the weekday values below are the ones inside those ranges (5% steps) that best reproduce the page's equity
-# curve trade by trade (fitted on Jun 17 - Dec 17 2026, so only earlier dates are unseen). EDG3 fits a 15-minute London
-# balance, not 60. EDG6 is only partly recovered: about 16 of its 39 trades match.
+# weekdays (04 also prints a 0% breakeven trigger for Thursday); the weekday values below are the ones inside those ranges
+# (5% steps) that best reproduce the page's equity curve trade by trade (fitted on Jun 17 - Dec 17 2026, so only earlier
+# dates are unseen). EDG3 fits a 15-minute London balance, not 60. EDG6 uses the printed 15-minute chart but is NOT
+# recovered: 13 entry rules were tried and none fits its curve clearly better than a shuffled curve.
 TEMPLATES = {
     "EDG1-NQ-ASIA-ORB15": Spec("NQ", "asia", "orb", or_min=15, tf=15, tp1=.25, sl=.25, max_range_pct=.5, max_risk_usd=3000,
                                days={d: dict(side="both" if d == "Thu" else "short") for d in ("Mon", "Tue", "Wed", "Thu", "Fri")}),
@@ -377,7 +405,7 @@ TEMPLATES = {
         "Mon": _o("short", 0.6, 2, 0.45, 0.45),
         "Tue": _o("both", 0.75, 1.9, 0.45, 0.25),
         "Wed": _o("short", 0.5, 1.75, 0.5, 0.5),
-        "Thu": _o("short", 0.5, 1.45, 0.45, 0),
+        "Thu": _o("short", 0.5, 1.45, 0, 0),
         "Fri": _o("long", 0.7, 1.45, 0.45, 0.45)}),
     "EDG5-ES-NY-ORB10": Spec("ES", "ny", "orb", or_min=10, tf=5, max_range_pct=5, max_risk_usd=2950, days={
         "Mon": _o("short", 0.45, 1.9, 0.65, 0),
@@ -385,18 +413,39 @@ TEMPLATES = {
         "Wed": _o("long", 0.6, 1.9, 0.5, 0.05),
         "Thu": _o("long", 0.5, 1.9, 0.5, 0.05),
         "Fri": _o("long", 0.5, 1.95, 0.5, 0)}),
-    "EDG6-ES-NY-IB60": Spec("ES", "ny", "ib", ib_min=60, tf=5, contracts=2, cancel_at_tp1=True, days={
-        "Mon": _i("both", 0.35, 0.75, 0.35, 0.9, 0.25, 0.25, 270),
-        "Tue": _i("short", 0.3, 0.95, 0.3, 0.9, 0.5, 0.25, 330),
-        "Wed": _i("short", 0.3, 0.75, 0.35, 0.85, 0.25, 0.05, 210),
-        "Thu": _i("short", 0.3, 0.9, 0.25, 0.95, 0.65, 0.65, 150),
-        "Fri": _i("long", 0.5, 0.8, 0.35, 0.75, 0.5, 0.5, 390)}),
+    "EDG6-ES-NY-IB60": Spec("ES", "ny", "ib", ib_min=60, tf=15, contracts=2, cancel_at_tp1=True, days={
+        "Mon": _i("both", 0.5, 1, 0.25, 0.75, 0.25, 0.25, 180),
+        "Tue": _i("short", 0.3, 0.75, 0.25, 0.75, 0.75, 0.25, 360),
+        "Wed": _i("short", 0.35, 0.8, 0.3, 0.75, 0.25, 0, 150),
+        "Thu": _i("short", 0.3, 0.85, 0.25, 0.75, 0, 0.5, 180),
+        "Fri": _i("long", 0.3, 0.95, 0.25, 0.75, 0.5, 0.5, 150)}),
     "EDG7-ES-ASIA-ORB10": Spec("ES", "asia", "orb", or_min=10, tf=5, max_range_pct=1.25, max_risk_usd=1050, days={
         "Mon": _o("long", 0.65, 1.75, 0.3, 0.2),
         "Tue": _o("short", 0.75, 1.95, 0.75, 0.75),
         "Wed": _o("both", 0.55, 1.95, 0.3, 0.2),
         "Thu": _o("long", 0.5, 1.8, 0.3, 0.2),
         "Fri": _o("long", 0.5, 1.75, 0.55, 0.75)}),
+}
+
+
+# One improved version per template: same market, session and entry type, one setting for all weekdays. Picked on
+# 2025-12-28 .. 2026-12-24 AND on the Nasdaq 100 index feed 2018-2025 (up in both 2018-21 and 2022-25), out of
+# 87 million settings, so every number for them before 2026-12-25 is in-sample.
+IMPROVED = {
+    "EDG1-IMPROVED": Spec("NQ", "asia", "orb", or_min=30, tf=15, mode="long_first", tp1=1.0, sl=1.0, be_trigger=.5,
+                          be_offset=.25, rel_range=(.7, 99.), trend=(5, 1)),
+    "EDG2-IMPROVED": Spec("NQ", "asia", "orb", or_min=30, tf=15, mode="long_first", tp1=.5, tp2=1.5, sl=1.0, be_trigger=1.0,
+                          be_offset=0.0, rel_range=(.7, 99.), trend=(5, 1), contracts=2),
+    "EDG3-IMPROVED": Spec("ES", "london", "ib", ib_min=15, tf=15, mode="long_any", ext=.1, tp1=.25, tp2=.7, sl=2.0,
+                          cutoff_min=75, cancel_at_tp1=True, rel_range=(0., 1.5), contracts=2),
+    "EDG4-IMPROVED": Spec("NQ", "london", "orb", or_min=60, tf=5, mode="long_any", tp1=.25, sl=2.5, be_trigger=.5,
+                          be_offset=.25, rel_range=(0., 1.5), trend=(20, -1)),
+    "EDG5-IMPROVED": Spec("ES", "ny", "orb", or_min=30, tf=5, mode="long_any", tp1=.75, sl=1.25, be_trigger=.5,
+                          be_offset=.25, rel_range=(0., 1.5)),
+    "EDG6-IMPROVED": Spec("ES", "ny", "ib", ib_min=30, tf=5, mode="long_any", ext=0.0, tp1=.5, tp2=.95, sl=1.25,
+                          be_trigger=1.0, be_offset=0.0, cancel_at_tp1=True, rel_range=(0., 1.5), trend=(20, -1), contracts=2),
+    "EDG7-IMPROVED": Spec("ES", "asia", "orb", or_min=60, tf=5, mode="long_any", tp1=.625, sl=1.0, be_trigger=.75,
+                          be_offset=.5, rel_range=(.7, 99.), trend=(5, 1)),
 }
 
 

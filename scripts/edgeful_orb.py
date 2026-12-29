@@ -218,7 +218,8 @@ def rules(s: dict) -> str:
           "short_any": "first downside break"}[s["mode"]]
     if s["kind"] == "orb":
         e = f"{s['or_min']}m opening range, {s['tf']}m candle close outside it, {md}"
-        x = f"target {s['tp1'] * 100:g}% of range, stop {s['sl'] * 100:g}%, both from entry"
+        two = f" and {s['tp2'] * 100:g}% (2 contracts)" if s.get("tp2") and s["tp2"] != s["tp1"] else ""
+        x = f"target {s['tp1'] * 100:g}%{two} of range, stop {s['sl'] * 100:g}%, both from entry"
     else:
         e = f"{s['ib_min']}m initial balance, after a break limit entry {s['ext'] * 100:g}% back inside the range, {md}" + (
             f", fills until {s['cutoff_min']}m after the session start" if s.get("cutoff_min") else "") + (
@@ -228,6 +229,13 @@ def rules(s: dict) -> str:
     be = "" if bt is None else f"; at {bt * 100:g}% of the way to {'target' if s['kind'] == 'orb' else 'target 1'} the stop moves to entry" + (
         f" +{s['be_offset'] * 100:g}% of that distance" if s.get("be_offset") else "")
     cap = "" if s.get("max_range_pct") is None else f"; skip ranges of {s['max_range_pct']:g}% of price or more"
+    rr, tr = s.get("rel_range"), s.get("trend")
+    if rr:
+        lo, hi = rr
+        cap += "; only when the range is " + (f"{lo:g} to {hi:g} times" if lo and hi < 90 else f"at least {lo:g} times" if lo else f"under {hi:g} times"
+                                              ) + " the median of the last 20 sessions"
+    if tr:
+        cap += f"; only {'with' if tr[1] > 0 else 'against'} the {tr[0]}-day trend (price before the session vs its {tr[0]}-day average)"
     return f"{s['market']} {S}: {e}; {x}{be}{cap}; out at session end"
 
 
@@ -294,6 +302,7 @@ def library(min_t=2.0):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--download", action="store_true")
+    ap.add_argument("--start", default="2025-12-20", help="first day for --download")
     ap.add_argument("--replicate", action="store_true")
     ap.add_argument("--check", type=Path)
     ap.add_argument("--sweep", action="store_true")
@@ -301,7 +310,7 @@ def main(argv=None):
     ap.add_argument("--library", action="store_true")
     a = ap.parse_args(argv)
     if a.download:
-        download()
+        download(a.start)
     if a.replicate:
         replicate()
     if a.check:

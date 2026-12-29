@@ -134,3 +134,47 @@ def test_library_specs_load():
     assert (lib.net_12m > 0).all() and lib.library_id.is_unique
     for s in lib.spec.head(50):
         E.Spec.from_json(s)
+
+
+def test_relative_range_and_trend_use_only_earlier_sessions():
+    rng = np.random.default_rng(3)
+    idx = pd.date_range("2026-01-05 00:00", "2026-03-20 23:59", freq="1min", tz=E.NY)
+    c = 5000 + np.cumsum(rng.normal(0, .5, len(idx)))
+    b = pd.DataFrame({"open": np.r_[c[0], c[:-1]], "close": c}, index=idx)
+    b["high"], b["low"] = b[["open", "close"]].max(axis=1) + .25, b[["open", "close"]].min(axis=1) - .25
+    b = b[b.index.dayofweek < 5]
+    ss = E.sessions(b, "ny")
+    e = E.orb_entries(b, ss, 15, 5, .25, "ny")
+    ratio, way = E.day_filters(e, b.close.to_numpy(), True, 5)
+    j = 30
+    assert np.isclose(ratio[j], e.R[j] / np.median(e.R[j - 20:j]))
+    i0 = int(e.i0[j])
+    assert way[j] == np.sign(c[i0 - 1] - c[i0 - 1380 * 5:i0].mean())
+    # changing every bar from this session's start on leaves its trend unchanged
+    b2 = b.copy()
+    b2.iloc[i0:] += 500
+    assert E.day_filters(e, b2.close.to_numpy(), True, 5)[1][j] == way[j]
+    base = E.Spec("ES", "ny", "orb", tp1=.5, sl=1.0, or_min=15, tf=5)
+    allt = E.run(b, base)
+    up = E.run(b, E.replace(base, trend=(5, 1)))
+    dn = E.run(b, E.replace(base, trend=(5, -1)))
+    assert 0 < len(up) < len(allt) and len(up) + len(dn) == len(allt)
+    small = E.run(b, E.replace(base, rel_range=(0., 1.)))
+    med = dict(zip(e.day, ratio))
+    assert len(small) and all(np.isnan(med[d]) or med[d] < 1 for d in small.day)
+    # a later start date must not change the filters of the days that remain
+    late = E.run(b, E.replace(base, rel_range=(0., 1.)), start="2026-03-02")
+    assert late.usd.tolist() == small.usd[small.day >= pd.Timestamp("2026-03-02").date()].tolist()
+
+
+def test_improved_models_match_their_templates_market_and_session():
+    assert len(E.IMPROVED) == 7
+    for (k, s), t in zip(E.IMPROVED.items(), E.TEMPLATES.values()):
+        assert (s.market, s.session, s.kind, s.contracts) == (t.market, t.session, t.kind, t.contracts), k
+        assert E.Spec.from_json(json.dumps(E.asdict(s))) == s
+    if E.IMPROVED_LIBRARY.exists():
+        L = E.load_library(E.IMPROVED_LIBRARY)
+        assert set(E.IMPROVED) <= set(L.pick.dropna())
+        assert (L.net_12m > 0).all() and (L.net_2018_21_nq > 0).all() and (L.net_2022_25_nq > 0).all()
+        for j in L.spec.head(50):
+            E.Spec.from_json(j)
